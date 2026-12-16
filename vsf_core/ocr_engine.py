@@ -1,4 +1,4 @@
-"""Cross-GPU ONNX Runtime (DirectML / CUDA / CPU) OCR wrapper built on RapidOCR 3."""
+"""Cross-GPU ONNX Runtime (DirectML / CUDA / CPU) OCR wrapper built on RapidOCR 3 + AsterNet VI."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from typing import Any
 import numpy as np
 import onnxruntime as ort
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
+
+from vsf_core.vi_recognizer import VietnameseLineRecognizer
 
 
 def detect_compute_provider(prefer_gpu: bool = True) -> tuple[str, str]:
@@ -25,25 +27,31 @@ def detect_compute_provider(prefer_gpu: bool = True) -> tuple[str, str]:
 
 
 class SubtitleOCREngine:
-    """Thread-safe wrapper around RapidOCR configured for video subtitle crops."""
+    """Wrapper combining RapidOCR GPU text detection/recognition with AsterNet Vietnamese OCR."""
 
-    def __init__(self, language: str = "multi", prefer_gpu: bool = True) -> None:
+    def __init__(self, language: str = "vi", prefer_gpu: bool = True) -> None:
         self.language = language
         self.provider_code, self.device_label = detect_compute_provider(prefer_gpu)
         self._engine: RapidOCR | None = None
+        self._vi_rec: VietnameseLineRecognizer | None = None
 
         if language != "images_only":
             self._engine = self._init_rapidocr(language, self.provider_code)
+            if language == "vi":
+                self._vi_rec = VietnameseLineRecognizer()
 
     def _build_params(self, language: str, provider_code: str) -> dict[str, Any]:
         params: dict[str, Any] = {
             "Global.log_level": "error",
-            "Global.use_cls": False,  # Subtitles are horizontal; skipping 180-deg cls speeds up ~20%
+            "Global.use_cls": False,
             "EngineConfig.onnxruntime.use_dml": provider_code == "dml",
             "EngineConfig.onnxruntime.use_cuda": provider_code == "cuda",
         }
 
-        if language == "latin":
+        if language == "vi":
+            # RapidOCR runs fast GPU text detection; Vietnamese recognition uses AsterNet
+            params["Global.use_rec"] = False
+        elif language == "latin":
             params["Rec.ocr_version"] = OCRVersion.PPOCRV5
             params["Rec.model_type"] = ModelType.MOBILE
             params["Rec.lang_type"] = LangRec.LATIN
@@ -52,7 +60,6 @@ class SubtitleOCREngine:
             params["Rec.model_type"] = ModelType.MOBILE
             params["Rec.lang_type"] = LangRec.KOREAN
         else:
-            # "multi": pre-bundled PP-OCRv6 small covers Chinese + English + Japanese offline
             params["Rec.ocr_version"] = OCRVersion.PPOCRV6
             params["Rec.model_type"] = ModelType.SMALL
             params["Rec.lang_type"] = LangRec.CH
@@ -64,11 +71,79 @@ class SubtitleOCREngine:
             return RapidOCR(params=self._build_params(language, provider_code))
         except Exception:
             if provider_code != "cpu":
-                # Graceful fallback to CPU if GPU driver / DirectX 12 fails on an older PC
                 self.provider_code = "cpu"
                 self.device_label = "🖥️ CPU (Fallback)"
                 return RapidOCR(params=self._build_params(language, "cpu"))
             raise
+
+    def _recognize_vietnamese_crop(
+        self,
+        bgr_crop: np.ndarray,
+        min_confidence: float,
+    ) -> tuple[str, float]:
+        """Detect text boxes on GPU via RapidOCR, merge same-row boxes, and recognize with AsterNet."""
+        assert self._engine is not None and self._vi_rec is not None
+        det_out = self._engine(bgr_crop, use_det=True, use_cls=False, use_rec=False, unclip_ratio=1.6)
+        boxes = getattr(det_out, "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return "", 0.0
+
+        crop_h, crop_w = bgr_crop.shape[:2]
+        raw_rects: list[tuple[float, float, float, float, float, float]] = []
+        for b in boxes:
+            arr = np.asarray(b, dtype=np.float32)
+            x1 = float(np.min(arr[:, 0]))
+            y1 = float(np.min(arr[:, 1]))
+            x2 = float(np.max(arr[:, 0]))
+            y2 = float(np.max(arr[:, 1]))
+            bh = max(8.0, y2 - y1)
+            yc = 0.5 * (y1 + y2)
+            raw_rects.append((yc, bh, x1, y1, x2, y2))
+
+        # Group boxes belonging to the same horizontal subtitle line
+        raw_rects.sort(key=lambda r: r[0])
+        line_groups: list[list[tuple[float, float, float, float, float, float]]] = [[raw_rects[0]]]
+        for rect in raw_rects[1:]:
+            prev_yc = line_groups[-1][0][0]
+            prev_bh = line_groups[-1][0][1]
+            if abs(rect[0] - prev_yc) <= 0.55 * max(prev_bh, rect[1]):
+                line_groups[-1].append(rect)
+            else:
+                line_groups.append([rect])
+
+        recognized_lines: list[str] = []
+        scores: list[float] = []
+
+        for grp in line_groups:
+            gx1 = min(r[2] for r in grp)
+            gy1 = min(r[3] for r in grp)
+            gx2 = max(r[4] for r in grp)
+            gy2 = max(r[5] for r in grp)
+            gh = max(8.0, gy2 - gy1)
+
+            # Slight top/bottom margin (+8% top, +4% bottom) on top of unclip_ratio=1.6
+            # keeps character height optimal (~54-56px -> 32px) while preserving top diacritics
+            pad_top = int(round(0.08 * gh))
+            pad_bot = int(round(0.04 * gh))
+            pad_x = int(round(0.12 * gh))
+            ix1 = max(0, int(np.floor(gx1)) - pad_x)
+            iy1 = max(0, int(np.floor(gy1)) - pad_top)
+            ix2 = min(crop_w, int(np.ceil(gx2)) + pad_x)
+            iy2 = min(crop_h, int(np.ceil(gy2)) + pad_bot)
+
+            if ix2 - ix1 < 10 or iy2 - iy1 < 8:
+                continue
+
+            line_strip = bgr_crop[iy1:iy2, ix1:ix2]
+            txt, conf = self._vi_rec.recognize_line(line_strip)
+            if txt and conf >= min_confidence:
+                recognized_lines.append(txt)
+                scores.append(conf)
+
+        if not recognized_lines:
+            return "", 0.0
+        avg_conf = float(sum(scores) / len(scores))
+        return "\n".join(recognized_lines).strip(), avg_conf
 
     def recognize_crop(
         self,
@@ -82,6 +157,9 @@ class SubtitleOCREngine:
         """
         if self._engine is None or bgr_crop is None or bgr_crop.size == 0:
             return "", 0.0
+
+        if self.language == "vi" and self._vi_rec is not None:
+            return self._recognize_vietnamese_crop(bgr_crop, min_confidence)
 
         result = self._engine(bgr_crop, text_score=min_confidence)
         if not result or not result.txts or not result.scores:
@@ -107,7 +185,6 @@ class SubtitleOCREngine:
         if not items:
             return "", 0.0
 
-        # Group boxes belonging to the same horizontal subtitle line, then sort top-to-bottom
         items.sort(key=lambda it: it[0])
         lines: list[list[tuple[float, str, float]]] = []
         current_line: list[tuple[float, str, float]] = [(items[0][1], items[0][3], items[0][4])]
@@ -133,4 +210,3 @@ class SubtitleOCREngine:
 
         avg_conf = float(sum(all_scores) / len(all_scores)) if all_scores else 0.0
         return "\n".join(formatted_lines).strip(), avg_conf
-

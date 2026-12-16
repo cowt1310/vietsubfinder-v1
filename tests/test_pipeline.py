@@ -148,6 +148,64 @@ def test_full_video_hardsub_pipeline(tmp_path: Path) -> None:
     assert abs(entries[2].start_ms - 3400) <= 250
 
 
+def _get_vi_font(size: int = 28) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for candidate in (
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/tahoma.ttf",
+    ):
+        if Path(candidate).exists():
+            return ImageFont.truetype(candidate, size)
+    return ImageFont.load_default()
+
+
+def test_vietnamese_hardsub_video_pipeline(tmp_path: Path) -> None:
+    """Verify full-diacritic Vietnamese video hardsubs extract accurately end-to-end."""
+    video_file = tmp_path / "vi_hardsub.avi"
+    fps = 20.0
+    width, height = 960, 540
+    total_frames = 80
+    writer = cv2.VideoWriter(str(video_file), cv2.VideoWriter_fourcc(*"MJPG"), fps, (width, height))
+    assert writer.isOpened()
+
+    font = _get_vi_font(34)
+    schedule = [
+        (0.40, 1.80, "Không hổ là đồ đệ của Khoái Thủ Châm Vương"),
+        (2.20, 3.60, "Phụ đề tiếng Việt chuẩn xác từng dấu câu"),
+    ]
+    try:
+        for idx in range(total_frames):
+            t_sec = idx / fps
+            bg = np.full((height, width, 3), (45, 52, 68), dtype=np.uint8)
+            cv2.circle(bg, (80 + (idx * 6) % 600, 110), 40, (90, 120, 80), -1)
+            for s_t, e_t, txt in schedule:
+                if s_t <= t_sec < e_t:
+                    pil_img = Image.fromarray(cv2.cvtColor(bg, cv2.COLOR_BGR2RGB))
+                    draw = ImageDraw.Draw(pil_img)
+                    bbox = draw.textbbox((0, 0), txt, font=font)
+                    tx = (width - (bbox[2] - bbox[0])) // 2
+                    ty = int(height * 0.78)
+                    for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1)):
+                        draw.text((tx + ox, ty + oy), txt, font=font, fill=(0, 0, 0))
+                    draw.text((tx, ty), txt, font=font, fill=(255, 255, 255))
+                    bg = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+                    break
+            writer.write(bg)
+    finally:
+        writer.release()
+
+    cfg = ScanConfig(
+        roi=ROIBox(left=0.03, top=0.70, right=0.97, bottom=0.95),
+        sample_fps=10.0,
+        language="vi",
+        prefer_gpu=True,
+    )
+    entries = run_extraction_pipeline(video_file, cfg)
+    assert len(entries) == 2, f"Expected 2 Vietnamese subtitles, got: {entries}"
+    assert entries[0].text == "Không hổ là đồ đệ của Khoái Thủ Châm Vương"
+    assert entries[1].text == "Phụ đề tiếng Việt chuẩn xác từng dấu câu"
+
+
 def test_pyside6_main_window_offscreen(tmp_path: Path) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication

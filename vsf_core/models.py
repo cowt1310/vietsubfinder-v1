@@ -8,8 +8,9 @@ import numpy as np
 
 
 LANGUAGE_CHOICES: dict[str, str] = {
+    "vi": "Tiếng Việt đầy đủ dấu (AsterNet AI + GPU Det)",
     "multi": "Đa ngôn ngữ: Trung / Anh / Nhật (PP-OCRv6 Offline)",
-    "latin": "Tiếng Anh / Latin có dấu (PP-OCRv5)",
+    "latin": "Tiếng Anh / Latin Châu Âu (PP-OCRv5)",
     "korean": "Tiếng Hàn (PP-OCRv5)",
     "images_only": "Chỉ tách khung thời gian & xuất ảnh chữ (Không OCR)",
 }
@@ -63,7 +64,7 @@ class ScanConfig:
     frame_change_threshold: float = 0.25
     min_duration_ms: int = 240
     merge_gap_ms: int = 450
-    language: str = "multi"
+    language: str = "vi"
     use_kmeans_filter: bool = False
     kmeans_clusters: int = 3
     min_ocr_confidence: float = 0.45

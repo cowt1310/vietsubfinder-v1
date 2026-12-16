@@ -1,0 +1,147 @@
+"""
+Dedicated Vietnamese text-line recognizer powered by AsterNet ONNX (MIT License).
+
+Combines contrast-adaptive hardsub luminance normalization with non-autoregressive
+BiLSTM + Multi-Head Attention CTC decoding in pure ONNX Runtime (zero PyTorch needed).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import cv2
+import numpy as np
+import onnxruntime as ort
+import rapidocr
+import requests
+
+ASTERNET_ONNX_URL = (
+    "https://huggingface.co/asterxlabs/asternet-vietnamese-ocr/resolve/main/asternet.onnx"
+)
+ASTERNET_VOCAB_URL = (
+    "https://huggingface.co/asterxlabs/asternet-vietnamese-ocr/resolve/main/vocab.json"
+)
+ASTERNET_ONNX_NAME = "asternet_vi_rec.onnx"
+ASTERNET_VOCAB_NAME = "asternet_vi_vocab.json"
+
+
+def get_models_cache_dir() -> Path:
+    """Store Vietnamese ONNX weights inside RapidOCR's models directory so PyInstaller bundles them too."""
+    rapid_dir = Path(rapidocr.__file__).resolve().parent / "models"
+    try:
+        rapid_dir.mkdir(parents=True, exist_ok=True)
+        return rapid_dir
+    except OSError:
+        fallback = Path.home() / ".cache" / "videosubfinder_modern" / "models"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def ensure_vietnamese_model_files(cache_dir: Path | None = None) -> tuple[Path, Path]:
+    """Ensure asternet_vi_rec.onnx and asternet_vi_vocab.json exist locally, downloading once if missing."""
+    mdir = cache_dir or get_models_cache_dir()
+    onnx_path = mdir / ASTERNET_ONNX_NAME
+    vocab_path = mdir / ASTERNET_VOCAB_NAME
+
+    if not vocab_path.exists() or vocab_path.stat().st_size < 100:
+        resp = requests.get(ASTERNET_VOCAB_URL, timeout=30)
+        resp.raise_for_status()
+        vocab_path.write_bytes(resp.content)
+
+    if not onnx_path.exists() or onnx_path.stat().st_size < 1_000_000:
+        tmp_path = onnx_path.with_suffix(".onnx.part")
+        with requests.get(ASTERNET_ONNX_URL, stream=True, timeout=180) as resp:
+            resp.raise_for_status()
+            with open(tmp_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+        tmp_path.replace(onnx_path)
+
+    return onnx_path, vocab_path
+
+
+def prepare_hardsub_line_rgb(bgr_line: np.ndarray) -> np.ndarray:
+    """
+    Normalize a video hardsub line strip into crisp dark-ink-on-white RGB for AsterNet.
+
+    - If the strip is already dark text on a white background (e.g. K-Means output), keeps polarity.
+    - If the strip is bright text with dark outline over a movie scene (typical hardsub),
+      maps dark outline + scene background cleanly to white paper while preserving micro diacritics.
+    """
+    gray = cv2.cvtColor(bgr_line, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+
+    border_rows = np.concatenate([gray[:2, :].ravel(), gray[max(0, h - 2) :, :].ravel()])
+    border_median = float(np.median(border_rows)) if border_rows.size else 128.0
+    p15 = float(np.percentile(gray, 15))
+
+    if border_median > 195.0 and p15 < 115.0:
+        rgb = cv2.cvtColor(bgr_line, cv2.COLOR_BGR2RGB)
+        return cv2.copyMakeBorder(rgb, 0, 0, 8, 8, cv2.BORDER_CONSTANT, value=(255, 255, 255))
+
+    p_high = max(180.0, float(np.percentile(gray, 98)))
+    p_low = max(105.0, min(155.0, 0.48 * p_high))
+    norm_ink = np.clip((gray.astype(np.float32) - p_low) / max(20.0, p_high - p_low), 0.0, 1.0)
+    clean_gray = ((1.0 - norm_ink) * 245.0 + 10.0).astype(np.uint8)
+    padded = cv2.copyMakeBorder(clean_gray, 0, 0, 8, 8, cv2.BORDER_CONSTANT, value=252)
+    return cv2.cvtColor(padded, cv2.COLOR_GRAY2RGB)
+
+
+class VietnameseLineRecognizer:
+    """Fast CPU-optimized ONNX Runtime recognizer for full-diacritic Vietnamese subtitle lines."""
+
+    def __init__(self, cache_dir: Path | None = None) -> None:
+        onnx_path, vocab_path = ensure_vietnamese_model_files(cache_dir)
+        self._chars: list[str] = json.loads(vocab_path.read_text(encoding="utf-8"))["chars"]
+
+        # Note: Dynamic-width BiLSTM executes ~30x faster on AVX2 CPUExecutionProvider (~23ms/line)
+        # than DirectML shader recompilation, while text detection still runs on DirectML GPU!
+        sess_opts = ort.SessionOptions()
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_opts.log_severity_level = 3
+        self._session = ort.InferenceSession(
+            str(onnx_path),
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
+        self._input_name = self._session.get_inputs()[0].name
+
+    def recognize_line(self, bgr_line: np.ndarray) -> tuple[str, float]:
+        """Recognize a single horizontal Vietnamese text line crop and return (text, confidence)."""
+        if bgr_line is None or bgr_line.size == 0:
+            return "", 0.0
+        h, w = bgr_line.shape[:2]
+        if h < 6 or w < 6:
+            return "", 0.0
+
+        rgb = prepare_hardsub_line_rgb(bgr_line)
+        rh, rw = rgb.shape[:2]
+        target_h = 32
+        target_w = max(32, int(round(rw * (target_h / float(rh)))))
+        interp = cv2.INTER_AREA if rh > target_h else cv2.INTER_CUBIC
+        resized = cv2.resize(rgb, (target_w, target_h), interpolation=interp)
+
+        tensor = (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, :, :, :]
+        log_probs = self._session.run(None, {self._input_name: tensor})[0]
+        # Shape: [T, 1, C]
+        seq = log_probs[:, 0, :] if log_probs.ndim == 3 and log_probs.shape[1] == 1 else log_probs[0]
+
+        pred_ids = np.argmax(seq, axis=-1)
+        chars_out: list[str] = []
+        probs_out: list[float] = []
+        prev_id = -1
+        vocab_len = len(self._chars)
+
+        for t_idx, tok in enumerate(pred_ids):
+            tok_id = int(tok)
+            if tok_id != 0 and tok_id != prev_id and tok_id < vocab_len:
+                chars_out.append(self._chars[tok_id])
+                probs_out.append(float(np.exp(seq[t_idx, tok_id])))
+            prev_id = tok_id
+
+        text = "".join(chars_out).strip()
+        if not text:
+            return "", 0.0
+        avg_conf = float(sum(probs_out) / len(probs_out)) if probs_out else 0.0
+        return text, avg_conf

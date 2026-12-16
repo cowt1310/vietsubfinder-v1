@@ -6,6 +6,7 @@
 
 ## ✨ Điểm nổi bật
 
+- **Hỗ trợ Tiếng Việt đầy đủ dấu 100% + Đa ngôn ngữ:** Tích hợp mô hình AI chuyên biệt cho tiếng Việt (**AsterNet Vietnamese OCR** chuẩn dấu `ă, â, đ, ê, ô, ơ, ư, ổ, ệ, ắ...`) kết hợp cùng **RapidOCR (PP-OCRv6 / v5)** cho tiếng Trung, Anh, Nhật, Hàn.
 - **Một mạch từ Video ➔ File `.SRT`:** Không cần xuất hàng ngàn file ảnh trung gian ra ổ cứng SSD rồi đem qua phần mềm khác OCR như bản cổ điển.
 - **Tăng tốc GPU tương thích mọi máy Windows (`DirectML`):** Tự động tận dụng card rời **NVIDIA (RTX/GTX)**, **AMD Radeon** lẫn card tích hợp **Intel Iris/UHD** qua DirectX 12 mà **không cần cài Visual Studio hay CUDA Toolkit**. Tự chuyển về CPU an toàn nếu máy không hỗ trợ GPU.
 - **Lọc khung hình siêu tốc (>1.000 FPS trên RAM):** Kế thừa ý tưởng lọc mật độ cạnh chữ Sobel (`VEdges`) và độ ổn định khung hình theo thời gian của VideoSubFinder gốc, tự bỏ qua ~95% khung hình trống/lặp.
@@ -54,4 +55,4 @@ Sau khi chạy xong, toàn bộ bản chạy độc lập sẽ nằm trong thư 
 
 - Dự án được phân phối theo giấy phép **GNU General Public License v2.0 (GPLv2)** — xem chi tiết trong file [LICENSE](LICENSE).
 - Kế thừa ý tưởng thuật toán dò vùng phụ đề cứng từ dự án gốc **[VideoSubFinder](https://sourceforge.net/projects/videosubfinder/)** của tác giả **Simeon Kosnitsky** (`skosnits@gmail.com`).
-- Sử dụng động cơ nhận diện chữ mã nguồn mở **[RapidOCR](https://github.com/RapidAI/RapidOCR)** (Apache-2.0), **OpenCV**, **ONNX Runtime DirectML** và **PySide6 (Qt for Python)**.
+- Sử dụng động cơ nhận diện chữ mã nguồn mở **[RapidOCR](https://github.com/RapidAI/RapidOCR)** (Apache-2.0), **[AsterNet Vietnamese OCR](https://huggingface.co/asterxlabs/asternet-vietnamese-ocr)** (MIT), **OpenCV**, **ONNX Runtime DirectML** và **PySide6 (Qt for Python)**.

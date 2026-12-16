@@ -98,7 +98,11 @@ def main() -> int:
     parser.add_argument("-i", "--input", help="Đường dẫn video đầu vào (chạy CLI nếu kèm --cli)")
     parser.add_argument("-o", "--output", help="Đường dẫn file .srt đầu ra")
     parser.add_argument("--cli", action="store_true", help="Chạy chế độ dòng lệnh không mở giao diện")
-    parser.add_argument("--lang", default="multi", choices=["multi", "latin", "korean", "images_only"])
+    parser.add_argument(
+        "--lang",
+        default="vi",
+        choices=["vi", "multi", "latin", "korean", "images_only"],
+    )
     parser.add_argument("--fps", type=float, default=8.0, help="Tốc độ lấy mẫu khung hình (mặc định 8 FPS)")
     parser.add_argument("--kmeans", action="store_true", help="Bật lọc nền K-Means trước khi OCR")
     parser.add_argument("--cpu", action="store_true", help="Ép chạy bằng CPU thay vì GPU DirectML")
