@@ -219,6 +219,25 @@ def test_asternet_extreme_aspect_ratio_no_crash() -> None:
     assert isinstance(conf, float)
 
 
+def test_unicode_vietnamese_path_image_saving(tmp_path: Path) -> None:
+    """Regression test: cv2.imwrite fails silently on Vietnamese paths on Windows; verify imencode fix."""
+    vn_dir = tmp_path / "Đô Thị Cổ Tiên Y Tập 238_sub_images"
+    video_file = tmp_path / "sample.avi"
+    _create_synthetic_hardsub_video(video_file)
+
+    cfg = ScanConfig(
+        roi=ROIBox(left=0.05, top=0.72, right=0.95, bottom=0.95),
+        sample_fps=10.0,
+        language="images_only",
+        save_images_dir=str(vn_dir),
+    )
+    entries = run_extraction_pipeline(video_file, cfg)
+    saved_pngs = sorted(vn_dir.glob("*.png"))
+    assert len(entries) >= 3
+    assert len(saved_pngs) == len(entries)
+    assert all(p.stat().st_size > 100 for p in saved_pngs)
+
+
 def test_pyside6_main_window_offscreen(tmp_path: Path) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication

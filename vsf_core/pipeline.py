@@ -16,6 +16,13 @@ from vsf_core.ocr_engine import SubtitleOCREngine
 _NORM_RE = re.compile(r"[\s\W_]+", flags=re.UNICODE)
 
 
+def _save_image_unicode_safe(img_path: Path, bgr_img) -> None:
+    """Write BGR numpy image to disk safely even when Windows path has Vietnamese/CJK Unicode."""
+    ok, encoded = cv2.imencode(".png", bgr_img)
+    if ok:
+        img_path.write_bytes(encoded.tobytes())
+
+
 def normalize_for_compare(text: str) -> str:
     """Strip whitespace and punctuation to compare two OCR strings robustly."""
     compact = _NORM_RE.sub("", text.lower())
@@ -134,11 +141,6 @@ def run_extraction_pipeline(
             if not text:
                 continue
 
-        if save_dir is not None:
-            ts_tag = ms_to_srt_timestamp(seg.start_ms).replace(":", "_").replace(",", "_")
-            img_file = save_dir / f"sub_{len(results) + 1:04d}_{ts_tag}.png"
-            cv2.imwrite(str(img_file), seg.frame_crop_bgr)
-
         # Live streaming deduplication with previous entry
         if (
             results
@@ -162,6 +164,10 @@ def run_extraction_pipeline(
                 confidence=conf,
             )
             results.append(entry)
+            if save_dir is not None:
+                ts_tag = ms_to_srt_timestamp(entry.start_ms).replace(":", "_").replace(",", "_")
+                img_file = save_dir / f"sub_{entry.index:04d}_{ts_tag}.png"
+                _save_image_unicode_safe(img_file, seg.frame_crop_bgr)
             if on_entry_added:
                 on_entry_added(entry)
 
