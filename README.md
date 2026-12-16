@@ -1,66 +1,57 @@
-<div align="center">
-    <img src="https://a.fsdn.com/allura/p/videosubfinder/icon?1682935141?&w=90">
-</div>
+# 🎬 VideoSubFinder Modern (Python + GPU DirectML)
 
-## VideoSubFinder ([Simeon Kosnitsky](https://sourceforge.net/u/skosnits/profile/))
+Ứng dụng tách phụ đề cứng (**Hardsub**) từ video xuất thẳng ra file **`.SRT`** với giao diện **Dark Mode hiện đại (PySide6 / Qt6)**, thuật toán lọc khung hình nhanh trên RAM và AI nhận diện chữ **RapidOCR (PP-OCRv6 / v5)** tăng tốc phần cứng đa nền tảng qua **ONNX Runtime DirectML**.
 
-⚠️ This repo is automatically synchronized from [SourceForge VideoSubFinder](https://videosubfinder.sourceforge.io/).
+---
 
-### Introduction
+## ✨ Điểm nổi bật
 
-The main purpose of this program is to provide functionality for extract hardcoded subtitles (hardsub) from video.
+- **Một mạch từ Video ➔ File `.SRT`:** Không cần xuất hàng ngàn file ảnh trung gian ra ổ cứng SSD rồi đem qua phần mềm khác OCR như bản cổ điển.
+- **Tăng tốc GPU tương thích mọi máy Windows (`DirectML`):** Tự động tận dụng card rời **NVIDIA (RTX/GTX)**, **AMD Radeon** lẫn card tích hợp **Intel Iris/UHD** qua DirectX 12 mà **không cần cài Visual Studio hay CUDA Toolkit**. Tự chuyển về CPU an toàn nếu máy không hỗ trợ GPU.
+- **Lọc khung hình siêu tốc (>1.000 FPS trên RAM):** Kế thừa ý tưởng lọc mật độ cạnh chữ Sobel (`VEdges`) và độ ổn định khung hình theo thời gian của VideoSubFinder gốc, tự bỏ qua ~95% khung hình trống/lặp.
+- **Tùy chọn lọc nền K-Means (`cv2.kmeans`):** Hỗ trợ bóc nền video phức tạp trước khi đọc chữ khi cần thiết.
+- **Giao diện trực quan:** Kéo thả video vào khung xem, nắm kéo 4 góc hộp màu xanh để chọn vùng dò phụ đề, xem phụ đề nhảy trực tiếp lên bảng theo thời gian thực, bấm vào dòng bất kỳ để tua video kiểm tra và nhấp đúp sửa chữ ngay trên bảng.
 
-It provides two main features:
+---
 
-1. Autodetection of frames with hardcoded text (hardsub) on video with saving info about timing positions.
+## 🚀 Cách chạy nhanh
 
-2. Generation of cleared from background text images, which allows with usage of OCR programs (like FineReader, Subtitle Edit, Google Drive) to generate complete subtitles with original text and timing.
+### Cách 1: Nhấp đúp chạy ngay (Khuyên dùng)
+Nhấp đúp vào file **`run_app.bat`** trong thư mục dự án:
+- Nếu đã có sẵn môi trường `.venv`, ứng dụng mở lên ngay lập tức.
+- Nếu bạn bè mới clone repo về lần đầu (máy chỉ cần có sẵn Python), `run_app.bat` sẽ tự động tải môi trường Python 3.12 cục bộ và cài đặt đầy đủ thư viện rồi mở ứng dụng.
 
-For working of this program on Windows will be required "Microsoft Visual C++ Redistributable runtime libraries 2022":
-<https://support.microsoft.com/en-us/help/2977003/the-latest-supported-visual-c-downloads>
+### Cách 2: Chạy từ Terminal
+```powershell
+# Mở giao diện Desktop
+.\.venv\Scripts\python.exe app.py
 
-Latest versions were built and tested on:
+# Hoặc chạy chế độ dòng lệnh ngầm (CLI) xuất thẳng ra .srt
+.\.venv\Scripts\python.exe app.py --cli -i "duong_dan_video.mp4" -o "ket_qua.srt" --lang multi
+```
 
-- Windows 10 x64,
-- Ubuntu 20.04.5 LTS,
-- openSUSE Leap 15.4,
-- Arch Linux (EndeavourOS Cassini Nova 03-2023)
+---
 
-For faster support in case of bug fixes please contact me in:
-<https://vk.com/skosnits>
+## 📦 Đóng gói thành file `.exe` gửi cho bạn bè (không cần cài Python)
 
-### For donate
+Chạy lệnh sau trong PowerShell:
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_exe.ps1
+```
+Sau khi chạy xong, toàn bộ bản chạy độc lập sẽ nằm trong thư mục `dist\VideoSubFinderModern\`. Bạn chỉ cần nén thư mục đó thành `.zip` gửi cho bạn bè giải nén bấm `VideoSubFinderModern.exe` là dùng được luôn.
 
-<https://sourceforge.net/projects/videosubfinder/donate>
+---
 
-### Features
+## 🧪 Chạy kiểm thử tự động
 
-- video text detection
-- text extraction from video frames
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/test_pipeline.py -v
+```
 
-### Best Way to Get Help
+---
 
-Unfortunately, this project hasn't indicated the best way to get help, but that does not mean there are no ways to get support for VideoSubFinder. In cases like this, we recommend contacting the project admin(s) if possible, or asking for help on third-party support forums or social media. Many open source projects have their own dedicated website or social media profiles where users can get support.
+## 📜 Giấy phép & Ghi nhận (License & Credits)
 
-Check out the other support options below.
-
-### Other Ways Of Getting Help
-
-Here are some other places where you can look for information about this project.
-
-### Project Trackers
-
-[Bugs](https://sourceforge.net/p/videosubfinder/bugs/)
-
-### Project Forums
-
-[Discussion](https://sourceforge.net/p/videosubfinder/discussion/)
-
-### Project Samples
-
-<div>
-    <img src="https://a.fsdn.com/con/app/proj/videosubfinder/screenshots/example_1.png/245/183/1">&nbsp;
-    <img src="https://a.fsdn.com/con/app/proj/videosubfinder/screenshots/example_2.png/245/183/1">&nbsp;
-    <img src="https://a.fsdn.com/con/app/proj/videosubfinder/screenshots/example_3.png/245/183/1">&nbsp;
-    <img src="https://a.fsdn.com/con/app/proj/videosubfinder/screenshots/example_4.png/245/183/1">
-</div>
+- Dự án được phân phối theo giấy phép **GNU General Public License v2.0 (GPLv2)** — xem chi tiết trong file [LICENSE](LICENSE).
+- Kế thừa ý tưởng thuật toán dò vùng phụ đề cứng từ dự án gốc **[VideoSubFinder](https://sourceforge.net/projects/videosubfinder/)** của tác giả **Simeon Kosnitsky** (`skosnits@gmail.com`).
+- Sử dụng động cơ nhận diện chữ mã nguồn mở **[RapidOCR](https://github.com/RapidAI/RapidOCR)** (Apache-2.0), **OpenCV**, **ONNX Runtime DirectML** và **PySide6 (Qt for Python)**.

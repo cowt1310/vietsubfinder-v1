@@ -1,0 +1,172 @@
+"""Automated end-to-end tests for VideoSubFinder Modern (Core CV/OCR pipeline + PySide6 UI)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+import pytest
+
+from vsf_core.detector import apply_kmeans_text_filter
+from vsf_core.exporter import export_srt, parse_srt
+from vsf_core.models import (
+    ROIBox,
+    ScanConfig,
+    SubtitleEntry,
+    ms_to_srt_timestamp,
+    srt_timestamp_to_ms,
+)
+from vsf_core.ocr_engine import SubtitleOCREngine
+from vsf_core.pipeline import run_extraction_pipeline
+
+
+def _get_font(size: int = 28) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for candidate in (
+        "C:/Windows/Fonts/msyh.ttc",  # Microsoft YaHei (supports Chinese + English cleanly)
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    ):
+        if Path(candidate).exists():
+            return ImageFont.truetype(candidate, size)
+    return ImageFont.load_default()
+
+
+def _create_synthetic_hardsub_video(video_path: Path) -> None:
+    """
+    Create a 5.0s, 20 FPS (100 frames) 640x360 video with moving background patterns
+    and 3 hardcoded subtitles (including a direct back-to-back switch at 1.70s!).
+    """
+    fps = 20.0
+    width, height = 640, 360
+    total_frames = 100
+    fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+    writer = cv2.VideoWriter(str(video_path), fourcc, fps, (width, height))
+    assert writer.isOpened(), "Failed to open OpenCV VideoWriter"
+
+    font = _get_font(28)
+    schedule = [
+        (0.50, 1.70, "Hello World 2026"),
+        (1.70, 2.90, "Second Subtitle Line"),  # Back-to-back with zero blank gap!
+        (3.40, 4.60, "VideoSubFinder GPU"),
+    ]
+
+    try:
+        for idx in range(total_frames):
+            t_sec = idx / fps
+            # Animated gradient background outside/behind subtitle band
+            bg = np.zeros((height, width, 3), dtype=np.uint8)
+            shift = (idx * 7) % 120
+            bg[:, :, 0] = 35 + (shift // 3)
+            bg[:, :, 1] = 40
+            bg[:, :, 2] = 50
+            # Moving circle in upper scene area
+            cx = 60 + ((idx * 5) % (width - 120))
+            cv2.circle(bg, (cx, 120), 45, (90, 140, 80), -1)
+
+            active_text = None
+            for s_t, e_t, txt in schedule:
+                if s_t <= t_sec < e_t:
+                    active_text = txt
+                    break
+
+            if active_text:
+                pil_img = Image.fromarray(cv2.cvtColor(bg, cv2.COLOR_BGR2RGB))
+                draw = ImageDraw.Draw(pil_img)
+                bbox = draw.textbbox((0, 0), active_text, font=font)
+                tw = bbox[2] - bbox[0]
+                tx = (width - tw) // 2
+                ty = int(height * 0.80)
+                # Classic hardsub black outline + white fill
+                for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1)):
+                    draw.text((tx + ox, ty + oy), active_text, font=font, fill=(0, 0, 0))
+                draw.text((tx, ty), active_text, font=font, fill=(255, 255, 255))
+                bg = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+
+            writer.write(bg)
+    finally:
+        writer.release()
+
+
+def test_srt_roundtrip(tmp_path: Path) -> None:
+    assert ms_to_srt_timestamp(3_723_456) == "01:02:03,456"
+    assert srt_timestamp_to_ms("01:02:03,456") == 3_723_456
+    assert srt_timestamp_to_ms("00:00:05.200") == 5_200
+
+    sample = [
+        SubtitleEntry(index=1, start_ms=500, end_ms=1700, text="First line"),
+        SubtitleEntry(index=2, start_ms=2000, end_ms=3500, text="Second line\nWith two rows"),
+    ]
+    srt_file = export_srt(sample, tmp_path / "out.srt")
+    parsed = parse_srt(srt_file.read_text(encoding="utf-8"))
+    assert len(parsed) == 2
+    assert parsed[0].text == "First line"
+    assert parsed[0].start_ms == 500
+    assert parsed[1].text == "Second line\nWith two rows"
+    assert parsed[1].end_ms == 3500
+
+
+def test_kmeans_filter_preserves_shape_and_ocr() -> None:
+    pil_img = Image.new("RGB", (420, 72), (65, 95, 70))
+    draw = ImageDraw.Draw(pil_img)
+    font = _get_font(28)
+    draw.text((24, 18), "Clean KMeans Test", font=font, fill=(255, 255, 255))
+    bgr = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+
+    filtered = apply_kmeans_text_filter(bgr, num_clusters=3)
+    assert filtered.shape == bgr.shape
+    assert filtered.dtype == np.uint8
+
+    engine = SubtitleOCREngine(language="multi", prefer_gpu=True)
+    txt, conf = engine.recognize_crop(filtered, min_confidence=0.35)
+    assert "kmeans" in txt.lower().replace(" ", "")
+    assert conf > 0.5
+
+
+def test_full_video_hardsub_pipeline(tmp_path: Path) -> None:
+    video_file = tmp_path / "sample_hardsub.avi"
+    _create_synthetic_hardsub_video(video_file)
+
+    cfg = ScanConfig(
+        roi=ROIBox(left=0.05, top=0.72, right=0.95, bottom=0.95),
+        sample_fps=10.0,
+        language="multi",
+        prefer_gpu=True,
+    )
+    entries = run_extraction_pipeline(video_file, cfg)
+
+    assert len(entries) == 3, f"Expected 3 subtitles, got: {entries}"
+    assert "hello" in entries[0].text.lower()
+    assert "second" in entries[1].text.lower()
+    assert "videosubfinder" in entries[2].text.lower().replace(" ", "")
+
+    # Verify timestamps accuracy within +-250ms
+    assert abs(entries[0].start_ms - 500) <= 250
+    assert abs(entries[0].end_ms - 1700) <= 250
+    assert abs(entries[1].start_ms - 1700) <= 250
+    assert abs(entries[2].start_ms - 3400) <= 250
+
+
+def test_pyside6_main_window_offscreen(tmp_path: Path) -> None:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from vsf_ui.main_window import MainWindow
+
+    video_file = tmp_path / "ui_test.avi"
+    _create_synthetic_hardsub_video(video_file)
+
+    app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    win.load_video(str(video_file))
+    win.seek_to_ms(800)
+
+    win.sub_table.add_entry(
+        SubtitleEntry(index=1, start_ms=500, end_ms=1700, text="UI Test Subtitle", confidence=0.95)
+    )
+    collected = win.sub_table.get_entries()
+    assert len(collected) == 1
+    assert collected[0].text == "UI Test Subtitle"
+    win.close()
+    assert app is not None
+

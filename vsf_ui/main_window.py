@@ -1,0 +1,706 @@
+"""Main desktop window and background QThread worker for VideoSubFinder Modern."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import time
+import traceback
+import cv2
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QIcon
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from vsf_core.detector import VideoMetadata, probe_video
+from vsf_core.exporter import export_srt, parse_srt
+from vsf_core.models import (
+    LANGUAGE_CHOICES,
+    ScanConfig,
+    SubtitleEntry,
+    ms_to_display_time,
+)
+from vsf_core.ocr_engine import SubtitleOCREngine, detect_compute_provider
+from vsf_core.pipeline import run_extraction_pipeline
+from vsf_ui.subtitle_table import SubtitleTableWidget
+from vsf_ui.video_canvas import VideoCanvasWidget
+
+
+class ExtractionWorker(QThread):
+    """Runs hardsub detection and GPU/CPU OCR off the UI thread."""
+
+    statusChanged = Signal(str)
+    deviceDetected = Signal(str)
+    progressUpdated = Signal(float, float)  # percent, fps
+    entryAdded = Signal(object)
+    entryUpdated = Signal(object)
+    scanCompleted = Signal(int, float, bool)  # total_entries, elapsed_sec, was_cancelled
+    scanFailed = Signal(str)
+
+    def __init__(self, video_path: str, config: ScanConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.video_path = video_path
+        self.config = config
+        self._cancelled = False
+
+    def request_cancel(self) -> None:
+        self._cancelled = True
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled
+
+    def run(self) -> None:
+        t0 = time.perf_counter()
+        try:
+            self.statusChanged.emit("Đang khởi tạo mô hình AI OCR...")
+            engine = SubtitleOCREngine(
+                language=self.config.language,
+                prefer_gpu=self.config.prefer_gpu,
+            )
+            self.deviceDetected.emit(engine.device_label)
+
+            if self._cancelled:
+                self.scanCompleted.emit(0, 0.0, True)
+                return
+
+            self.statusChanged.emit("Đang quét khung hình & nhận diện phụ đề...")
+            entries = run_extraction_pipeline(
+                video_path=self.video_path,
+                config=self.config,
+                ocr_engine=engine,
+                on_progress=lambda pct, fps: self.progressUpdated.emit(pct, fps),
+                on_entry_added=lambda entry: self.entryAdded.emit(entry),
+                on_entry_updated=lambda entry: self.entryUpdated.emit(entry),
+                should_cancel=self.is_cancelled,
+            )
+            elapsed = time.perf_counter() - t0
+            self.scanCompleted.emit(len(entries), elapsed, self._cancelled)
+        except Exception as exc:
+            tb = traceback.format_exc()
+            self.scanFailed.emit(f"{exc}\n\n{tb}")
+
+
+class MainWindow(QMainWindow):
+    """Modern single-window VideoSubFinder studio."""
+
+    def __init__(self, icon_path: Path | None = None) -> None:
+        super().__init__()
+        self.setWindowTitle("VideoSubFinder Modern — Tách Hardsub & AI OCR")
+        self.resize(1280, 780)
+        if icon_path and icon_path.exists():
+            self.setWindowIcon(QIcon(str(icon_path)))
+
+        self._video_meta: VideoMetadata | None = None
+        self._preview_cap: cv2.VideoCapture | None = None
+        self._current_ms: int = 0
+        self._trim_start_ms: int = 0
+        self._trim_end_ms: int = 0
+        self._worker: ExtractionWorker | None = None
+        self._last_export_dir: str = ""
+
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(40)
+        self._play_timer.timeout.connect(self._on_play_tick)
+
+        self._build_ui()
+        _, badge = detect_compute_provider(prefer_gpu=True)
+        self.lbl_device_badge.setText(badge)
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        root = QWidget(self)
+        self.setCentralWidget(root)
+        root_layout = QVBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # 1. Top Header Bar
+        top_bar = QFrame()
+        top_bar.setObjectName("TopBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(16, 10, 16, 10)
+        top_layout.setSpacing(12)
+
+        lbl_title = QLabel("🎬 VideoSubFinder Modern")
+        lbl_title.setObjectName("AppTitle")
+
+        self.lbl_device_badge = QLabel("⚡ GPU DirectML")
+        self.lbl_device_badge.setObjectName("DeviceBadge")
+
+        self.lbl_video_info = QLabel("Chưa mở video")
+        self.lbl_video_info.setObjectName("MutedLabel")
+
+        self.btn_open_video = QPushButton("📂 Mở Video")
+        self.btn_open_video.clicked.connect(self.on_open_video_dialog)
+
+        self.btn_import_srt = QPushButton("📥 Nhập .SRT")
+        self.btn_import_srt.clicked.connect(self.on_import_srt)
+
+        self.btn_export_srt = QPushButton("💾 Xuất file .SRT")
+        self.btn_export_srt.setObjectName("PrimaryBtn")
+        self.btn_export_srt.setEnabled(False)
+        self.btn_export_srt.clicked.connect(self.on_export_srt)
+
+        top_layout.addWidget(lbl_title)
+        top_layout.addWidget(self.lbl_device_badge)
+        top_layout.addSpacing(8)
+        top_layout.addWidget(self.lbl_video_info, 1)
+        top_layout.addWidget(self.btn_open_video)
+        top_layout.addWidget(self.btn_import_srt)
+        top_layout.addWidget(self.btn_export_srt)
+        root_layout.addWidget(top_bar)
+
+        # 2. Main Horizontal Splitter (Left: Video & Settings | Right: Subtitle Table)
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setContentsMargins(14, 12, 14, 10)
+
+        # --- Left Pane ---
+        left_card = QFrame()
+        left_card.setObjectName("Card")
+        left_layout = QVBoxLayout(left_card)
+        left_layout.setContentsMargins(12, 12, 12, 12)
+        left_layout.setSpacing(10)
+
+        self.video_canvas = VideoCanvasWidget()
+        self.video_canvas.videoFileDropped.connect(self.load_video)
+        left_layout.addWidget(self.video_canvas, 1)
+
+        # Timeline Scrubbing Row
+        timeline_row = QHBoxLayout()
+        timeline_row.setSpacing(8)
+
+        self.btn_play = QPushButton("▶")
+        self.btn_play.setFixedWidth(38)
+        self.btn_play.setEnabled(False)
+        self.btn_play.clicked.connect(self.on_toggle_play)
+
+        self.slider_timeline = QSlider(Qt.Orientation.Horizontal)
+        self.slider_timeline.setRange(0, 0)
+        self.slider_timeline.setEnabled(False)
+        self.slider_timeline.valueChanged.connect(self.on_timeline_scrubbed)
+
+        self.lbl_time = QLabel("00:00:00.000 / 00:00:00.000")
+        self.lbl_time.setObjectName("MutedLabel")
+
+        timeline_row.addWidget(self.btn_play)
+        timeline_row.addWidget(self.slider_timeline, 1)
+        timeline_row.addWidget(self.lbl_time)
+        left_layout.addLayout(timeline_row)
+
+        # Trim Range Row
+        trim_row = QHBoxLayout()
+        trim_row.setSpacing(8)
+
+        self.btn_set_start = QPushButton("[ Đặt điểm đầu")
+        self.btn_set_start.setEnabled(False)
+        self.btn_set_start.clicked.connect(self.on_set_trim_start)
+
+        self.btn_set_end = QPushButton("Đặt điểm cuối ]")
+        self.btn_set_end.setEnabled(False)
+        self.btn_set_end.clicked.connect(self.on_set_trim_end)
+
+        self.btn_reset_trim = QPushButton("↺ Toàn bộ video")
+        self.btn_reset_trim.setEnabled(False)
+        self.btn_reset_trim.clicked.connect(self.on_reset_trim)
+
+        self.lbl_trim_range = QLabel("Khoảng quét: Toàn bộ video")
+        self.lbl_trim_range.setObjectName("MutedLabel")
+
+        trim_row.addWidget(self.btn_set_start)
+        trim_row.addWidget(self.btn_set_end)
+        trim_row.addWidget(self.btn_reset_trim)
+        trim_row.addStretch(1)
+        trim_row.addWidget(self.lbl_trim_range)
+        left_layout.addLayout(trim_row)
+
+        # Scan Options Grid
+        opts_frame = QFrame()
+        opts_frame.setObjectName("Card")
+        opts_grid = QGridLayout(opts_frame)
+        opts_grid.setContentsMargins(12, 10, 12, 10)
+        opts_grid.setHorizontalSpacing(12)
+        opts_grid.setVerticalSpacing(8)
+
+        opts_grid.addWidget(QLabel("Ngôn ngữ & Chế độ OCR:"), 0, 0)
+        self.combo_lang = QComboBox()
+        for code, label in LANGUAGE_CHOICES.items():
+            self.combo_lang.addItem(label, code)
+        opts_grid.addWidget(self.combo_lang, 0, 1, 1, 3)
+
+        opts_grid.addWidget(QLabel("Tốc độ lấy mẫu (FPS):"), 1, 0)
+        self.spin_sample_fps = QSpinBox()
+        self.spin_sample_fps.setRange(2, 30)
+        self.spin_sample_fps.setValue(8)
+        self.spin_sample_fps.setToolTip("8 FPS cho độ chính xác ~120ms và tốc độ quét rất nhanh.")
+        opts_grid.addWidget(self.spin_sample_fps, 1, 1)
+
+        opts_grid.addWidget(QLabel("Ngưỡng tự tin OCR:"), 1, 2)
+        self.spin_conf = QDoubleSpinBox()
+        self.spin_conf.setRange(0.10, 0.95)
+        self.spin_conf.setSingleStep(0.05)
+        self.spin_conf.setValue(0.45)
+        opts_grid.addWidget(self.spin_conf, 1, 3)
+
+        self.chk_use_gpu = QCheckBox("⚡ Tăng tốc GPU (DirectML)")
+        self.chk_use_gpu.setChecked(True)
+
+        self.chk_kmeans = QCheckBox("🎨 Lọc nền K-Means (Video nền rối)")
+        self.chk_kmeans.setChecked(False)
+        self.chk_kmeans.setToolTip(
+            "Dùng thuật toán phân cụm màu K-Means bóc nền phức tạp trước khi đọc chữ."
+        )
+
+        self.chk_save_imgs = QCheckBox("🖼️ Lưu kèm ảnh cắt phụ đề")
+        self.chk_save_imgs.setChecked(False)
+
+        opts_grid.addWidget(self.chk_use_gpu, 2, 0, 1, 2)
+        opts_grid.addWidget(self.chk_kmeans, 2, 2, 1, 2)
+        opts_grid.addWidget(self.chk_save_imgs, 3, 0, 1, 2)
+
+        left_layout.addWidget(opts_frame)
+
+        # Action Buttons Row
+        action_row = QHBoxLayout()
+        action_row.setSpacing(10)
+
+        self.btn_start = QPushButton("🚀 Bắt đầu tách Hardsub")
+        self.btn_start.setObjectName("StartBtn")
+        self.btn_start.setEnabled(False)
+        self.btn_start.clicked.connect(self.on_start_scan)
+
+        self.btn_stop = QPushButton("⏹ Dừng lại")
+        self.btn_stop.setObjectName("DangerBtn")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.on_stop_scan)
+
+        action_row.addWidget(self.btn_start, 1)
+        action_row.addWidget(self.btn_stop)
+        left_layout.addLayout(action_row)
+
+        # --- Right Pane (Subtitle Table & Editor) ---
+        right_card = QFrame()
+        right_card.setObjectName("Card")
+        right_layout = QVBoxLayout(right_card)
+        right_layout.setContentsMargins(12, 12, 12, 12)
+        right_layout.setSpacing(10)
+
+        table_header = QHBoxLayout()
+        self.lbl_sub_count = QLabel("Danh sách phụ đề (0 dòng)")
+        self.lbl_sub_count.setObjectName("SectionTitle")
+
+        self.txt_filter = QLineEdit()
+        self.txt_filter.setPlaceholderText("🔍 Tìm nhanh nội dung...")
+        self.txt_filter.setMaximumWidth(210)
+        self.txt_filter.textChanged.connect(self._on_filter_changed)
+
+        self.btn_add_row = QPushButton("+ Thêm")
+        self.btn_add_row.clicked.connect(self._on_add_row)
+
+        self.btn_del_row = QPushButton("🗑 Xóa chọn")
+        self.btn_del_row.clicked.connect(self._on_delete_selected)
+
+        self.btn_clear_all = QPushButton("🧹 Xóa hết")
+        self.btn_clear_all.clicked.connect(self._on_clear_all)
+
+        table_header.addWidget(self.lbl_sub_count)
+        table_header.addStretch(1)
+        table_header.addWidget(self.txt_filter)
+        table_header.addWidget(self.btn_add_row)
+        table_header.addWidget(self.btn_del_row)
+        table_header.addWidget(self.btn_clear_all)
+        right_layout.addLayout(table_header)
+
+        self.sub_table = SubtitleTableWidget()
+        self.sub_table.seekRequested.connect(self.seek_to_ms)
+        self.sub_table.countChanged.connect(self._on_table_count_changed)
+        right_layout.addWidget(self.sub_table, 1)
+
+        splitter.addWidget(left_card)
+        splitter.addWidget(right_card)
+        splitter.setStretchFactor(0, 11)
+        splitter.setStretchFactor(1, 10)
+        root_layout.addWidget(splitter, 1)
+
+        # 3. Bottom Progress & Status Footer
+        footer = QFrame()
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(16, 6, 16, 10)
+        footer_layout.setSpacing(12)
+
+        self.lbl_status = QLabel("Sẵn sàng — Hãy mở một video để bắt đầu.")
+        self.lbl_status.setObjectName("MutedLabel")
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 1000)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("0.0%")
+        self.progress_bar.setFixedWidth(260)
+
+        self.lbl_fps = QLabel("Tốc độ: -- FPS")
+        self.lbl_fps.setObjectName("MutedLabel")
+
+        footer_layout.addWidget(self.lbl_status, 1)
+        footer_layout.addWidget(self.lbl_fps)
+        footer_layout.addWidget(self.progress_bar)
+        root_layout.addWidget(footer)
+
+    # ------------------------------------------------------------------
+    # Video Loading & Preview Playback
+    # ------------------------------------------------------------------
+    def on_open_video_dialog(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Chọn file Video có Hardsub",
+            self._last_export_dir or "",
+            "Video Files (*.mp4 *.mkv *.avi *.mov *.webm *.flv *.ts *.m4v *.wmv);;All Files (*.*)",
+        )
+        if path:
+            self.load_video(path)
+
+    def load_video(self, video_path: str) -> None:
+        self._stop_preview_playback()
+        if self._preview_cap is not None:
+            self._preview_cap.release()
+            self._preview_cap = None
+
+        try:
+            meta = probe_video(video_path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Lỗi mở Video", str(exc))
+            return
+
+        self._video_meta = meta
+        self._last_export_dir = str(Path(video_path).parent)
+        self._preview_cap = cv2.VideoCapture(meta.path)
+        self._play_timer.setInterval(max(15, int(round(1000.0 / max(10.0, meta.fps)))))
+
+        self._trim_start_ms = 0
+        self._trim_end_ms = meta.duration_ms
+        self._update_trim_label()
+
+        self.slider_timeline.blockSignals(True)
+        self.slider_timeline.setRange(0, max(0, meta.duration_ms))
+        self.slider_timeline.setValue(0)
+        self.slider_timeline.blockSignals(False)
+
+        for w in (
+            self.slider_timeline,
+            self.btn_play,
+            self.btn_set_start,
+            self.btn_set_end,
+            self.btn_reset_trim,
+            self.btn_start,
+        ):
+            w.setEnabled(True)
+
+        name = Path(meta.path).name
+        self.lbl_video_info.setText(
+            f"📄 {name}  |  {meta.width}×{meta.height}  |  {meta.fps:.2f} FPS  |  {ms_to_display_time(meta.duration_ms)}"
+        )
+        self.lbl_status.setText("Đã tải video. Kéo khung màu xanh bao quanh vùng phụ đề rồi bấm 'Bắt đầu tách Hardsub'.")
+
+        # Jump slightly into the video (or 0ms) to render initial preview
+        initial_ms = min(1000, meta.duration_ms // 5) if meta.duration_ms > 0 else 0
+        self.seek_to_ms(initial_ms)
+
+    def seek_to_ms(self, target_ms: int) -> None:
+        if self._preview_cap is None or self._video_meta is None:
+            return
+        clamped = max(0, min(self._video_meta.duration_ms, target_ms))
+        self._current_ms = clamped
+
+        if self.slider_timeline.value() != clamped:
+            self.slider_timeline.blockSignals(True)
+            self.slider_timeline.setValue(clamped)
+            self.slider_timeline.blockSignals(False)
+
+        self._preview_cap.set(cv2.CAP_PROP_POS_MSEC, clamped)
+        ok, frame = self._preview_cap.read()
+        if ok and frame is not None:
+            self.video_canvas.set_frame_bgr(frame)
+        self._update_time_label()
+
+    def on_timeline_scrubbed(self, value_ms: int) -> None:
+        self._stop_preview_playback()
+        self.seek_to_ms(value_ms)
+
+    def on_toggle_play(self) -> None:
+        if self._play_timer.isActive():
+            self._stop_preview_playback()
+        else:
+            if self._preview_cap is None or self._video_meta is None:
+                return
+            if self._current_ms >= self._video_meta.duration_ms - 80:
+                self.seek_to_ms(0)
+            self.btn_play.setText("⏸")
+            self._play_timer.start()
+
+    def _stop_preview_playback(self) -> None:
+        if self._play_timer.isActive():
+            self._play_timer.stop()
+        self.btn_play.setText("▶")
+
+    def _on_play_tick(self) -> None:
+        if self._preview_cap is None or self._video_meta is None:
+            self._stop_preview_playback()
+            return
+        ok, frame = self._preview_cap.read()
+        if not ok or frame is None:
+            self._stop_preview_playback()
+            return
+        pos_ms = int(self._preview_cap.get(cv2.CAP_PROP_POS_MSEC))
+        self._current_ms = max(self._current_ms, pos_ms)
+        self.video_canvas.set_frame_bgr(frame)
+        self.slider_timeline.blockSignals(True)
+        self.slider_timeline.setValue(min(self._video_meta.duration_ms, self._current_ms))
+        self.slider_timeline.blockSignals(False)
+        self._update_time_label()
+        if self._current_ms >= self._video_meta.duration_ms:
+            self._stop_preview_playback()
+
+    def _update_time_label(self) -> None:
+        total = self._video_meta.duration_ms if self._video_meta else 0
+        self.lbl_time.setText(f"{ms_to_display_time(self._current_ms)} / {ms_to_display_time(total)}")
+
+    # ------------------------------------------------------------------
+    # Trim Range Controls
+    # ------------------------------------------------------------------
+    def on_set_trim_start(self) -> None:
+        if not self._video_meta:
+            return
+        self._trim_start_ms = min(self._current_ms, max(0, self._trim_end_ms - 500))
+        self._update_trim_label()
+
+    def on_set_trim_end(self) -> None:
+        if not self._video_meta:
+            return
+        self._trim_end_ms = max(self._current_ms, self._trim_start_ms + 500)
+        self._update_trim_label()
+
+    def on_reset_trim(self) -> None:
+        if not self._video_meta:
+            return
+        self._trim_start_ms = 0
+        self._trim_end_ms = self._video_meta.duration_ms
+        self._update_trim_label()
+
+    def _update_trim_label(self) -> None:
+        if not self._video_meta:
+            self.lbl_trim_range.setText("Khoảng quét: Toàn bộ video")
+            return
+        if self._trim_start_ms <= 0 and self._trim_end_ms >= self._video_meta.duration_ms:
+            self.lbl_trim_range.setText("Khoảng quét: Toàn bộ video")
+        else:
+            self.lbl_trim_range.setText(
+                f"Khoảng quét: {ms_to_display_time(self._trim_start_ms)} → {ms_to_display_time(self._trim_end_ms)}"
+            )
+
+    # ------------------------------------------------------------------
+    # Extraction Pipeline Execution
+    # ------------------------------------------------------------------
+    def on_start_scan(self) -> None:
+        if self._video_meta is None or self._worker is not None:
+            return
+
+        self._stop_preview_playback()
+
+        if self.sub_table.rowCount() > 0:
+            ans = QMessageBox.question(
+                self,
+                "Xác nhận quét mới",
+                "Bảng hiện đang có phụ đề. Bạn có muốn xóa danh sách cũ để quét mới không?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+            )
+            if ans == QMessageBox.StandardButton.Cancel:
+                return
+            if ans == QMessageBox.StandardButton.Yes:
+                self.sub_table.clear_entries()
+
+        lang_code = str(self.combo_lang.currentData())
+        save_imgs_dir = ""
+        if self.chk_save_imgs.isChecked() or lang_code == "images_only":
+            vpath = Path(self._video_meta.path)
+            save_imgs_dir = str(vpath.parent / f"{vpath.stem}_sub_images")
+
+        cfg = ScanConfig(
+            roi=self.video_canvas.roi,
+            start_ms=self._trim_start_ms,
+            end_ms=self._trim_end_ms,
+            sample_fps=float(self.spin_sample_fps.value()),
+            language=lang_code,
+            use_kmeans_filter=self.chk_kmeans.isChecked(),
+            min_ocr_confidence=float(self.spin_conf.value()),
+            prefer_gpu=self.chk_use_gpu.isChecked(),
+            save_images_dir=save_imgs_dir,
+        )
+
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("0.0%")
+        self.btn_start.setEnabled(False)
+        self.btn_open_video.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+
+        self._worker = ExtractionWorker(self._video_meta.path, cfg, self)
+        self._worker.statusChanged.connect(self.lbl_status.setText)
+        self._worker.deviceDetected.connect(self.lbl_device_badge.setText)
+        self._worker.progressUpdated.connect(self._on_worker_progress)
+        self._worker.entryAdded.connect(self._on_worker_entry_added)
+        self._worker.entryUpdated.connect(self._on_worker_entry_updated)
+        self._worker.scanCompleted.connect(self._on_worker_completed)
+        self._worker.scanFailed.connect(self._on_worker_failed)
+        self._worker.start()
+
+    def on_stop_scan(self) -> None:
+        if self._worker is not None:
+            self.lbl_status.setText("Đang dừng tiến trình quét...")
+            self.btn_stop.setEnabled(False)
+            self._worker.request_cancel()
+
+    def _on_worker_progress(self, pct: float, fps: float) -> None:
+        self.progress_bar.setValue(int(round(pct * 10.0)))
+        self.progress_bar.setFormat(f"{pct:.1f}%")
+        self.lbl_fps.setText(f"Tốc độ: {fps:.0f} FPS")
+
+    def _on_worker_entry_added(self, entry: SubtitleEntry) -> None:
+        self.sub_table.add_entry(entry, auto_scroll=True)
+
+    def _on_worker_entry_updated(self, entry: SubtitleEntry) -> None:
+        self.sub_table.update_last_entry(entry)
+
+    def _on_worker_completed(self, total_count: int, elapsed: float, cancelled: bool) -> None:
+        self._cleanup_worker()
+        if cancelled:
+            self.lbl_status.setText(
+                f"⏹ Đã dừng quét theo yêu cầu ({self.sub_table.rowCount()} dòng thu được sau {elapsed:.1f}s)."
+            )
+        else:
+            self.progress_bar.setValue(1000)
+            self.progress_bar.setFormat("100.0%")
+            self.lbl_status.setText(
+                f"✅ Hoàn tất! Tách được {total_count} dòng phụ đề trong {elapsed:.1f} giây. Bấm 'Xuất file .SRT' để lưu."
+            )
+
+    def _on_worker_failed(self, err_msg: str) -> None:
+        self._cleanup_worker()
+        self.lbl_status.setText("❌ Có lỗi xảy ra trong quá trình quét.")
+        QMessageBox.critical(self, "Lỗi xử lý OCR / Video", err_msg)
+
+    def _cleanup_worker(self) -> None:
+        if self._worker is not None:
+            self._worker.wait(3000)
+            self._worker.deleteLater()
+            self._worker = None
+        self.btn_start.setEnabled(self._video_meta is not None)
+        self.btn_open_video.setEnabled(True)
+        self.btn_stop.setEnabled(False)
+
+    # ------------------------------------------------------------------
+    # Table Actions & SRT Import/Export
+    # ------------------------------------------------------------------
+    def _on_table_count_changed(self, count: int) -> None:
+        self.lbl_sub_count.setText(f"Danh sách phụ đề ({count} dòng)")
+        self.btn_export_srt.setEnabled(count > 0)
+
+    def _on_filter_changed(self, text: str) -> None:
+        self.sub_table.filter_rows(text)
+
+    def _on_add_row(self) -> None:
+        self.sub_table.insert_blank_row(self._current_ms)
+
+    def _on_delete_selected(self) -> None:
+        self.sub_table.delete_selected_rows()
+
+    def _on_clear_all(self) -> None:
+        if self.sub_table.rowCount() == 0:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Xóa toàn bộ bảng",
+            "Bạn chắc chắn muốn xóa tất cả các dòng phụ đề hiện có trên bảng?",
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self.sub_table.clear_entries()
+
+    def on_import_srt(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Nhập file phụ đề .SRT",
+            self._last_export_dir or "",
+            "SubRip Subtitle (*.srt);;All Files (*.*)",
+        )
+        if not path:
+            return
+        try:
+            content = Path(path).read_text(encoding="utf-8-sig")
+            entries = parse_srt(content)
+            self.sub_table.clear_entries()
+            for item in entries:
+                self.sub_table.add_entry(item, auto_scroll=False)
+            self.lbl_status.setText(f"📥 Đã nhập {len(entries)} dòng từ {Path(path).name}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Lỗi đọc file .SRT", str(exc))
+
+    def on_export_srt(self) -> None:
+        entries = self.sub_table.get_entries()
+        if not entries:
+            QMessageBox.information(self, "Chưa có dữ liệu", "Bảng phụ đề hiện đang trống.")
+            return
+
+        default_path = "subtitles.srt"
+        if self._video_meta is not None:
+            vp = Path(self._video_meta.path)
+            default_path = str(vp.with_suffix(".srt"))
+
+        save_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Lưu file phụ đề .SRT",
+            default_path,
+            "SubRip Subtitle (*.srt)",
+        )
+        if not save_path:
+            return
+
+        try:
+            out = export_srt(entries, save_path)
+            self._last_export_dir = str(out.parent)
+            self.lbl_status.setText(f"💾 Đã lưu thành công {len(entries)} dòng vào: {out}")
+            ans = QMessageBox.question(
+                self,
+                "Xuất .SRT thành công",
+                f"Đã lưu {len(entries)} dòng phụ đề tại:\n{out}\n\nBạn có muốn mở thư mục chứa file không?",
+            )
+            if ans == QMessageBox.StandardButton.Yes and os.name == "nt":
+                os.startfile(str(out.parent))  # type: ignore[attr-defined]
+        except Exception as exc:
+            QMessageBox.critical(self, "Lỗi lưu file .SRT", str(exc))
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._stop_preview_playback()
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self._worker.wait(4000)
+        if self._preview_cap is not None:
+            self._preview_cap.release()
+            self._preview_cap = None
+        event.accept()
+

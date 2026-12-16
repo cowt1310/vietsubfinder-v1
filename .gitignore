@@ -1,13 +1,30 @@
-# Ignore Everything
-*
+# Virtual environments
+.venv/
+venv/
+env/
 
-# But not:
-!*.cpp
-!*.c
-!*.hpp
-!*.h
-!*.cu
-!.gitignore
-# Or directories
-!*/
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
 
+# Packaging & build artifacts
+build/
+dist/
+*.spec
+
+# IDE & OS files
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Temporary & test outputs
+output/
+tmp/
+*.log
+tests/_tmp*/

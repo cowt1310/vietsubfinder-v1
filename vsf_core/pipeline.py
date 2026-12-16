@@ -1,0 +1,169 @@
+"""End-to-end streaming hardsub extraction, deduplication, and SRT generation pipeline."""
+
+from __future__ import annotations
+
+from difflib import SequenceMatcher
+from pathlib import Path
+import re
+from typing import Callable
+import cv2
+
+from vsf_core.detector import iter_subtitle_segments
+from vsf_core.models import ScanConfig, SubtitleEntry, ms_to_srt_timestamp
+from vsf_core.ocr_engine import SubtitleOCREngine
+
+
+_NORM_RE = re.compile(r"[\s\W_]+", flags=re.UNICODE)
+
+
+def normalize_for_compare(text: str) -> str:
+    """Strip whitespace and punctuation to compare two OCR strings robustly."""
+    compact = _NORM_RE.sub("", text.lower())
+    return compact if compact else text.strip().lower()
+
+
+def are_texts_equivalent(text_a: str, text_b: str, threshold: float = 0.85) -> bool:
+    """Return True if two subtitle strings represent the same spoken line (with minor OCR jitter)."""
+    na = normalize_for_compare(text_a)
+    nb = normalize_for_compare(text_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if min(len(na), len(nb)) <= 2:
+        return False
+    return SequenceMatcher(None, na, nb).ratio() >= threshold
+
+
+def merge_consecutive_subtitles(
+    entries: list[SubtitleEntry],
+    max_gap_ms: int = 450,
+) -> list[SubtitleEntry]:
+    """Merge consecutive subtitle entries that have equivalent text and small time gap."""
+    if not entries:
+        return []
+
+    merged: list[SubtitleEntry] = []
+    for item in entries:
+        if not merged:
+            merged.append(
+                SubtitleEntry(
+                    index=1,
+                    start_ms=item.start_ms,
+                    end_ms=item.end_ms,
+                    text=item.text,
+                    confidence=item.confidence,
+                )
+            )
+            continue
+
+        prev = merged[-1]
+        gap = item.start_ms - prev.end_ms
+        if gap <= max_gap_ms and are_texts_equivalent(prev.text, item.text):
+            prev.end_ms = max(prev.end_ms, item.end_ms)
+            if item.confidence > prev.confidence:
+                prev.text = item.text
+                prev.confidence = item.confidence
+        else:
+            merged.append(
+                SubtitleEntry(
+                    index=len(merged) + 1,
+                    start_ms=item.start_ms,
+                    end_ms=item.end_ms,
+                    text=item.text,
+                    confidence=item.confidence,
+                )
+            )
+    return merged
+
+
+def run_extraction_pipeline(
+    video_path: str | Path,
+    config: ScanConfig,
+    ocr_engine: SubtitleOCREngine | None = None,
+    on_progress: Callable[[float, float], None] | None = None,
+    on_entry_added: Callable[[SubtitleEntry], None] | None = None,
+    on_entry_updated: Callable[[SubtitleEntry], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> list[SubtitleEntry]:
+    """
+    Run streaming hardsub detection + OCR on video_path.
+
+    Callbacks:
+      - on_progress(percent_0_to_100, current_fps)
+      - on_entry_added(new_subtitle_entry)
+      - on_entry_updated(merged_last_subtitle_entry)
+      - should_cancel() -> bool
+    """
+    engine = ocr_engine or SubtitleOCREngine(
+        language=config.language,
+        prefer_gpu=config.prefer_gpu,
+    )
+
+    save_dir: Path | None = None
+    if config.save_images_dir:
+        save_dir = Path(config.save_images_dir)
+        save_dir.mkdir(parents=True, exist_ok=True)
+
+    results: list[SubtitleEntry] = []
+    img_counter = 0
+
+    def handle_detector_progress(done_ms: int, total_ms: int, fps: float) -> None:
+        if on_progress:
+            pct = min(100.0, max(0.0, (done_ms / max(1, total_ms)) * 100.0))
+            on_progress(pct, fps)
+
+    for seg in iter_subtitle_segments(
+        video_path=video_path,
+        config=config,
+        progress_cb=handle_detector_progress,
+        should_cancel=should_cancel,
+    ):
+        if should_cancel and should_cancel():
+            break
+
+        if config.language == "images_only":
+            img_counter += 1
+            text = f"[Sub_{img_counter:04d}]"
+            conf = 1.0
+        else:
+            text, conf = engine.recognize_crop(
+                seg.frame_crop_bgr,
+                min_confidence=config.min_ocr_confidence,
+            )
+            if not text:
+                continue
+
+        if save_dir is not None:
+            ts_tag = ms_to_srt_timestamp(seg.start_ms).replace(":", "_").replace(",", "_")
+            img_file = save_dir / f"sub_{len(results) + 1:04d}_{ts_tag}.png"
+            cv2.imwrite(str(img_file), seg.frame_crop_bgr)
+
+        # Live streaming deduplication with previous entry
+        if (
+            results
+            and config.language != "images_only"
+            and (seg.start_ms - results[-1].end_ms) <= config.merge_gap_ms
+            and are_texts_equivalent(results[-1].text, text)
+        ):
+            last = results[-1]
+            last.end_ms = max(last.end_ms, seg.end_ms)
+            if conf > last.confidence:
+                last.text = text
+                last.confidence = conf
+            if on_entry_updated:
+                on_entry_updated(last)
+        else:
+            entry = SubtitleEntry(
+                index=len(results) + 1,
+                start_ms=seg.start_ms,
+                end_ms=seg.end_ms,
+                text=text,
+                confidence=conf,
+            )
+            results.append(entry)
+            if on_entry_added:
+                on_entry_added(entry)
+
+    return results
+

@@ -1,0 +1,21 @@
+[project]
+name = "videosubfinder-modern"
+version = "2.0.0"
+description = "Modern Hardsub Extractor & AI OCR (PySide6 + OpenCV + ONNX Runtime DirectML)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "PySide6>=6.7.0",
+    "opencv-python>=4.9.0",
+    "numpy>=1.26.0",
+    "rapidocr>=2.0.0",
+    "onnxruntime-directml>=1.19.0; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pyinstaller>=6.10.0",
+]
+
