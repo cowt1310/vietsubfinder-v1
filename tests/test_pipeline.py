@@ -206,6 +206,19 @@ def test_vietnamese_hardsub_video_pipeline(tmp_path: Path) -> None:
     assert entries[1].text == "Phụ đề tiếng Việt chuẩn xác từng dấu câu"
 
 
+def test_asternet_extreme_aspect_ratio_no_crash() -> None:
+    """Regression test: ultra-wide / thin strips (>1024 scaled width) must never crash pos_encoder."""
+    from vsf_core.vi_recognizer import VietnameseLineRecognizer
+
+    rec = VietnameseLineRecognizer()
+    ultra_wide = np.full((10, 1800, 3), 240, dtype=np.uint8)
+    cv2.putText(ultra_wide, "Wide test", (30, 8), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (10, 10, 10), 1)
+    # Previously scaled to 32 * (1800 / 10) = 5760px (>1024px) and raised ONNXRuntimeError 256 by N
+    txt, conf = rec.recognize_line(ultra_wide)
+    assert isinstance(txt, str)
+    assert isinstance(conf, float)
+
+
 def test_pyside6_main_window_offscreen(tmp_path: Path) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication

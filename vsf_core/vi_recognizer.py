@@ -23,6 +23,8 @@ ASTERNET_VOCAB_URL = (
 )
 ASTERNET_ONNX_NAME = "asternet_vi_rec.onnx"
 ASTERNET_VOCAB_NAME = "asternet_vi_vocab.json"
+# AsterNet's internal positional encoder has max sequence length T=256 (stride 4 -> 1024px max width)
+MAX_ASTERNET_WIDTH = 1024
 
 
 def get_models_cache_dir() -> Path:
@@ -118,7 +120,7 @@ class VietnameseLineRecognizer:
         rgb = prepare_hardsub_line_rgb(bgr_line)
         rh, rw = rgb.shape[:2]
         target_h = 32
-        target_w = max(32, int(round(rw * (target_h / float(rh)))))
+        target_w = max(32, min(MAX_ASTERNET_WIDTH, int(round(rw * (target_h / float(rh))))))
         interp = cv2.INTER_AREA if rh > target_h else cv2.INTER_CUBIC
         resized = cv2.resize(rgb, (target_w, target_h), interpolation=interp)
 

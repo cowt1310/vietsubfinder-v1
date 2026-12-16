@@ -89,6 +89,9 @@ class SubtitleOCREngine:
             return "", 0.0
 
         crop_h, crop_w = bgr_crop.shape[:2]
+        min_box_h = max(11.0, 0.14 * crop_h)
+        border_clip_min_h = max(18.0, 0.25 * crop_h)
+
         raw_rects: list[tuple[float, float, float, float, float, float]] = []
         for b in boxes:
             arr = np.asarray(b, dtype=np.float32)
@@ -96,9 +99,19 @@ class SubtitleOCREngine:
             y1 = float(np.min(arr[:, 1]))
             x2 = float(np.max(arr[:, 0]))
             y2 = float(np.max(arr[:, 1]))
-            bh = max(8.0, y2 - y1)
+            bh = y2 - y1
+            bw = x2 - x1
+            if bh < min_box_h or bw < 8.0:
+                continue
+            # Ignore half-sliced lines touching top/bottom ROI boundary (e.g. clipped Chinese sub below ROI)
+            touches_top_or_bot = (y1 <= 3.0) or (y2 >= crop_h - 3.0)
+            if touches_top_or_bot and bh < border_clip_min_h:
+                continue
             yc = 0.5 * (y1 + y2)
             raw_rects.append((yc, bh, x1, y1, x2, y2))
+
+        if not raw_rects:
+            return "", 0.0
 
         # Group boxes belonging to the same horizontal subtitle line
         raw_rects.sort(key=lambda r: r[0])
@@ -136,7 +149,9 @@ class SubtitleOCREngine:
 
             line_strip = bgr_crop[iy1:iy2, ix1:ix2]
             txt, conf = self._vi_rec.recognize_line(line_strip)
-            if txt and conf >= min_confidence:
+            # Use slightly higher floor for CTC char probability to filter non-Vietnamese stroke noise
+            effective_min_conf = max(min_confidence, 0.62)
+            if txt and conf >= effective_min_conf:
                 recognized_lines.append(txt)
                 scores.append(conf)
 
