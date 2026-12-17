@@ -31,6 +31,7 @@ class VideoCanvasWidget(QWidget):
 
     roiChanged = Signal(object)  # Emits ROIBox
     videoFileDropped = Signal(str)
+    openVideoRequested = Signal()
 
     _HANDLE_RADIUS = 7.0
     _HIT_MARGIN = 10.0
@@ -47,7 +48,9 @@ class VideoCanvasWidget(QWidget):
         self._drag_start_pos = QPointF()
         self._drag_start_roi = ROIBox()
         self._drop_hover: bool = False
+        self._empty_hover: bool = False
         self._empty_icon_pix = render_svg_pixmap("upload_video", "#818CF8", 28, stroke_width=1.8)
+        self._empty_icon_hover_pix = render_svg_pixmap("upload_video", "#A5B4FC", 28, stroke_width=2.0)
 
     @property
     def roi(self) -> ROIBox:
@@ -155,8 +158,13 @@ class VideoCanvasWidget(QWidget):
 
         if self._qimage is None or self._qimage.isNull():
             drop_rect = vrect.adjusted(10, 10, -10, -10)
-            fill_col = QColor(99, 102, 241, 22) if self._drop_hover else QColor("#0B0C11")
-            border_col = QColor("#6366F1") if self._drop_hover else QColor("#252838")
+            active = self._drop_hover or self._empty_hover
+            fill_col = (
+                QColor(99, 102, 241, 24)
+                if self._drop_hover
+                else (QColor("#10121C") if self._empty_hover else QColor("#0B0C11"))
+            )
+            border_col = QColor("#6366F1") if active else QColor("#252838")
             painter.setBrush(fill_col)
             painter.setPen(QPen(border_col, 1.5, Qt.PenStyle.DashLine))
             painter.drawRoundedRect(drop_rect, 12, 12)
@@ -164,34 +172,35 @@ class VideoCanvasWidget(QWidget):
             cx = drop_rect.center().x()
             cy = drop_rect.center().y()
 
-            # Centered vector icon badge
+            # Centered clickable upload icon badge
             badge_size = 54.0
             badge_rect = QRectF(cx - badge_size / 2, cy - 52, badge_size, badge_size)
-            painter.setPen(QPen(QColor("#31354D") if not self._drop_hover else QColor("#6366F1"), 1.2))
-            painter.setBrush(QColor("#141624"))
+            painter.setPen(QPen(QColor("#6366F1") if active else QColor("#31354D"), 1.4 if active else 1.2))
+            painter.setBrush(QColor("#1C1F38") if active else QColor("#141624"))
             painter.drawRoundedRect(badge_rect, 14, 14)
 
-            if not self._empty_icon_pix.isNull():
-                logical = self._empty_icon_pix.deviceIndependentSize()
+            icon_pix = self._empty_icon_hover_pix if active else self._empty_icon_pix
+            if not icon_pix.isNull():
+                logical = icon_pix.deviceIndependentSize()
                 painter.drawPixmap(
                     int(badge_rect.center().x() - logical.width() / 2),
                     int(badge_rect.center().y() - logical.height() / 2),
-                    self._empty_icon_pix,
+                    icon_pix,
                 )
 
             # Title & helper copy (clean typography, zero emojis)
-            painter.setPen(QColor("#F4F4F5"))
+            painter.setPen(QColor("#FFFFFF") if active else QColor("#F4F4F5"))
             painter.setFont(QFont("Segoe UI", 12, QFont.Weight.DemiBold))
             title_rect = QRectF(drop_rect.left() + 16, cy + 12, drop_rect.width() - 32, 24)
-            painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, "Kéo thả file Video vào đây")
+            painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, "Kéo thả hoặc bấm để mở file Video")
 
-            painter.setPen(QColor("#71717A"))
+            painter.setPen(QColor("#A1A1AA") if active else QColor("#71717A"))
             painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Normal))
             sub_rect = QRectF(drop_rect.left() + 16, cy + 38, drop_rect.width() - 32, 22)
             painter.drawText(
                 sub_rect,
                 Qt.AlignmentFlag.AlignCenter,
-                "Hỗ trợ MP4, MKV, AVI, MOV, WebM  •  hoặc bấm Mở Video ở góc trên",
+                "Hỗ trợ MP4, MKV, AVI, MOV, WebM",
             )
 
             painter.setClipping(False)
@@ -284,9 +293,14 @@ class VideoCanvasWidget(QWidget):
         painter.drawRoundedRect(bg_rect, 10, 10)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton and self._qimage is not None:
+        if event.button() == Qt.MouseButton.LeftButton:
             vrect = self._compute_video_rect()
             pos = event.position()
+            if self._qimage is None or self._qimage.isNull():
+                drop_rect = vrect.adjusted(10, 10, -10, -10)
+                if drop_rect.contains(pos):
+                    self.openVideoRequested.emit()
+                return
             mode = self._hit_test(pos, vrect)
             if mode:
                 self._drag_mode = mode
@@ -298,6 +312,18 @@ class VideoCanvasWidget(QWidget):
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         vrect = self._compute_video_rect()
         pos = event.position()
+
+        if self._qimage is None or self._qimage.isNull():
+            drop_rect = vrect.adjusted(10, 10, -10, -10)
+            inside = drop_rect.contains(pos)
+            if inside != self._empty_hover:
+                self._empty_hover = inside
+                self.update()
+            if inside:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            else:
+                self.unsetCursor()
+            return
 
         if self._drag_mode is None:
             self._update_cursor_for_mode(self._hit_test(pos, vrect))
@@ -330,6 +356,13 @@ class VideoCanvasWidget(QWidget):
             new_roi = ROIBox(nl, nt, nr, nb)
 
         self.set_roi(new_roi, emit_signal=True)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        if self._empty_hover:
+            self._empty_hover = False
+            self.update()
+        self.unsetCursor()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:

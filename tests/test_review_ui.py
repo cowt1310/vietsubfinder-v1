@@ -179,3 +179,37 @@ def test_subtitle_table_smart_sticky_auto_scroll() -> None:
     finally:
         table.close()
 
+
+def test_empty_video_canvas_click_triggers_open_video() -> None:
+    """Clicking the centered upload dropzone on an empty VideoCanvasWidget emits openVideoRequested."""
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from vsf_ui.video_canvas import VideoCanvasWidget
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    canvas = VideoCanvasWidget()
+    canvas.resize(640, 360)
+    triggered: list[bool] = []
+    canvas.openVideoRequested.connect(lambda: triggered.append(True))
+
+    center = QPointF(320.0, 180.0)
+    ev = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        center,
+        center,
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    canvas.mousePressEvent(ev)
+    assert len(triggered) == 1
+
+    # Once a video frame is loaded, clicking the canvas must NOT reopen the file dialog
+    canvas.set_frame_bgr(np.zeros((180, 320, 3), dtype=np.uint8))
+    canvas.mousePressEvent(ev)
+    assert len(triggered) == 1
+    canvas.close()
+
+

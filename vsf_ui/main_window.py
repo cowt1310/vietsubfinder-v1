@@ -249,6 +249,7 @@ class MainWindow(QMainWindow):
 
         self.video_canvas = VideoCanvasWidget()
         self.video_canvas.videoFileDropped.connect(self.load_video)
+        self.video_canvas.openVideoRequested.connect(self.on_open_video_dialog)
         left_layout.addWidget(self.video_canvas, 1)
 
         # NLE Transport Row
