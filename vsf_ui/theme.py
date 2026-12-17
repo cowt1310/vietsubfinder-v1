@@ -361,6 +361,28 @@ QPushButton#IconDangerBtn:checked {
     border-color: #EF4444;
 }
 
+/* Floating Jump-to-Latest Pill inside SubtitleTable */
+QPushButton#JumpLatestBtn {
+    background-color: #4F46E5;
+    color: #FFFFFF;
+    border: 1.5px solid #818CF8;
+    border-radius: 17px;
+    padding: 0px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    min-height: 34px;
+    min-width: 34px;
+}
+
+QPushButton#JumpLatestBtn:hover {
+    background-color: #4338CA;
+    border-color: #A5B4FC;
+}
+
+QPushButton#JumpLatestBtn:pressed {
+    background-color: #3730A3;
+}
+
 /* ==================== Inputs, Combos & SpinBoxes ==================== */
 QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit {
     background-color: #161820;

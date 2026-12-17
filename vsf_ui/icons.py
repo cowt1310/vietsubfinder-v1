@@ -75,6 +75,7 @@ _SVG_PATHS: dict[str, str] = {
     "chevron_right": '<path d="m9 6 6 6-6 6"/>',
     "chevron_down": '<path d="m6 9 6 6 6-6"/>',
     "chevron_up": '<path d="m6 15 6-6 6 6"/>',
+    "arrow_down": '<path d="M12 5v14M6.5 13.5 12 19l5.5-5.5"/>',
     "refresh": '<path d="M21 12a9 9 0 0 0-15.5-6.3L3 8M3 3v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16M21 21v-5h-5"/>',
     "check": '<path d="M5 13l4.5 4.5L19 7.5"/>',
     "filter_clean": '<path d="M3 5h18l-7 8v5l-4 2v-7L3 5z"/>',

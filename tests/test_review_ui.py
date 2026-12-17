@@ -150,17 +150,22 @@ def test_subtitle_table_smart_sticky_auto_scroll() -> None:
         sb.setValue(4)
         app.processEvents()
         assert sb.value() == 4
+        assert table.btn_jump_latest.isVisible()
         for i in range(30, 40):
             table.add_entry(SubtitleEntry(i + 1, i * 1000, i * 1000 + 800, f"Dòng {i + 1}", 0.95), auto_scroll=True)
         app.processEvents()
         assert sb.value() == 4
+        assert "+10" in table.btn_jump_latest.text()
 
-        # User scrolls back down to bottom -> sticky auto-scroll resumes
-        sb.setValue(sb.maximum())
+        # Clicking the floating jump-to-latest button jumps to bottom, hides itself, and resumes auto-scroll
+        table.btn_jump_latest.click()
         app.processEvents()
+        assert sb.value() == sb.maximum()
+        assert not table.btn_jump_latest.isVisible()
         table.add_entry(SubtitleEntry(41, 41000, 41800, "Dòng 41", 0.95), auto_scroll=True)
         app.processEvents()
         assert sb.value() == sb.maximum()
+        assert not table.btn_jump_latest.isVisible()
 
         # Clicking a row pauses sticky auto-scroll even if scrollbar happened to be at the bottom
         table._on_cell_clicked(35, table.COL_TEXT)
@@ -169,6 +174,8 @@ def test_subtitle_table_smart_sticky_auto_scroll() -> None:
             table.add_entry(SubtitleEntry(i + 1, i * 1000, i * 1000 + 800, f"Dòng {i + 1}", 0.95), auto_scroll=True)
         app.processEvents()
         assert sb.value() == prev_val
+        assert table.btn_jump_latest.isVisible()
+        assert "+9" in table.btn_jump_latest.text()
     finally:
         table.close()
 

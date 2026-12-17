@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QResizeEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
+    QPushButton,
     QTableWidget,
     QTableWidgetItem,
     QWidget,
 )
 
 from vsf_core.models import SubtitleEntry, ms_to_display_time, srt_timestamp_to_ms
+from vsf_ui.icons import get_icon
 
 
 class SubtitleTableWidget(QTableWidget):
@@ -55,19 +57,85 @@ class SubtitleTableWidget(QTableWidget):
 
         self._updating_programmatically = False
         self._sticky_scroll = True
+        self._unseen_added = 0
+
+        # Floating "Jump to latest row" button anchored inside bottom-right of table viewport
+        self.btn_jump_latest = QPushButton(self.viewport())
+        self.btn_jump_latest.setObjectName("JumpLatestBtn")
+        self.btn_jump_latest.setIcon(get_icon("arrow_down", "#FFFFFF", 16, stroke_width=2.3))
+        self.btn_jump_latest.setIconSize(QSize(16, 16))
+        self.btn_jump_latest.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_jump_latest.setToolTip("Nhảy xuống dòng phụ đề mới nhất đang tách")
+        self.btn_jump_latest.clicked.connect(self.jump_to_latest)
+        self.btn_jump_latest.hide()
+
         self.cellClicked.connect(self._on_cell_clicked)
         self.currentCellChanged.connect(self._on_current_cell_changed)
         self.verticalScrollBar().valueChanged.connect(self._on_vscroll_changed)
+        self.verticalScrollBar().rangeChanged.connect(self._on_vscroll_range_changed)
 
     def _on_vscroll_changed(self, value: int) -> None:
         if self._updating_programmatically:
             return
         sb = self.verticalScrollBar()
-        self._sticky_scroll = (sb.maximum() == 0) or (value >= sb.maximum())
+        at_bottom = (sb.maximum() == 0) or (value >= sb.maximum())
+        self._sticky_scroll = at_bottom
+        if at_bottom:
+            self._unseen_added = 0
+        self._update_jump_button()
+
+    def _on_vscroll_range_changed(self, _min_val: int, _max_val: int) -> None:
+        self._update_jump_button()
+
+    def _update_jump_button(self) -> None:
+        sb = self.verticalScrollBar()
+        can_scroll = self.rowCount() > 0 and sb.maximum() > 0
+        away_from_bottom = sb.value() < sb.maximum()
+        show_btn = can_scroll and (away_from_bottom or not self._sticky_scroll)
+        if not show_btn:
+            self.btn_jump_latest.hide()
+            return
+
+        if self._unseen_added > 0:
+            self.btn_jump_latest.setText(f" +{self._unseen_added}")
+            self.btn_jump_latest.adjustSize()
+            w = max(72, self.btn_jump_latest.sizeHint().width() + 6)
+            self.btn_jump_latest.setFixedSize(w, 34)
+        else:
+            self.btn_jump_latest.setText("")
+            self.btn_jump_latest.setFixedSize(34, 34)
+
+        self._position_jump_button()
+        self.btn_jump_latest.show()
+        self.btn_jump_latest.raise_()
+
+    def _position_jump_button(self) -> None:
+        vp = self.viewport()
+        x = max(8, vp.width() - self.btn_jump_latest.width() - 14)
+        y = max(8, vp.height() - self.btn_jump_latest.height() - 12)
+        self.btn_jump_latest.move(x, y)
+
+    def jump_to_latest(self) -> None:
+        """Jump straight to the newest extracted subtitle row and resume live auto-scroll."""
+        self._sticky_scroll = True
+        self._unseen_added = 0
+        self._updating_programmatically = True
+        try:
+            self.scrollToBottom()
+        finally:
+            self._updating_programmatically = False
+        self._update_jump_button()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.btn_jump_latest.isVisible():
+            self._position_jump_button()
 
     def clear_entries(self) -> None:
         self._sticky_scroll = True
+        self._unseen_added = 0
         self.setRowCount(0)
+        self.btn_jump_latest.hide()
         self.countChanged.emit(0)
         self.rowSelected.emit(-1)
 
@@ -99,8 +167,11 @@ class SubtitleTableWidget(QTableWidget):
             self._populate_row(row, entry)
             if should_scroll:
                 self.scrollToBottom()
+            elif auto_scroll:
+                self._unseen_added += 1
         finally:
             self._updating_programmatically = False
+        self._update_jump_button()
         self.countChanged.emit(self.rowCount())
 
     def update_last_entry(self, entry: SubtitleEntry) -> None:
@@ -200,6 +271,7 @@ class SubtitleTableWidget(QTableWidget):
     def _on_cell_clicked(self, row: int, _col: int) -> None:
         # Pause live auto-scroll when the user clicks a row to inspect/check it during a scan
         self._sticky_scroll = False
+        self._update_jump_button()
         start_ms = self._parse_cell_ms(row, self.COL_START, 0)
         end_ms = self._parse_cell_ms(row, self.COL_END, start_ms)
         mid_ms = (start_ms + max(start_ms, end_ms)) // 2
