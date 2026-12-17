@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+import cv2
 import numpy as np
 import onnxruntime as ort
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
@@ -76,89 +77,151 @@ class SubtitleOCREngine:
                 return RapidOCR(params=self._build_params(language, "cpu"))
             raise
 
-    def _recognize_vietnamese_crop(
+    def _extract_vi_lines_from_boxes(
         self,
         bgr_crop: np.ndarray,
-        min_confidence: float,
+        boxes: Any,
+        pad_v: int,
+        effective_min_conf: float,
     ) -> tuple[str, float]:
-        """Detect text boxes on GPU via RapidOCR, merge same-row boxes, and recognize with AsterNet."""
-        assert self._engine is not None and self._vi_rec is not None
-        det_out = self._engine(bgr_crop, use_det=True, use_cls=False, use_rec=False, unclip_ratio=1.6)
-        boxes = getattr(det_out, "boxes", None)
-        if boxes is None or len(boxes) == 0:
-            return "", 0.0
-
+        assert self._vi_rec is not None
         crop_h, crop_w = bgr_crop.shape[:2]
         min_box_h = max(11.0, 0.14 * crop_h)
         border_clip_min_h = max(18.0, 0.25 * crop_h)
 
         raw_rects: list[tuple[float, float, float, float, float, float]] = []
+        full_height_rects: list[tuple[float, float, float, float, float, float]] = []
         for b in boxes:
             arr = np.asarray(b, dtype=np.float32)
             x1 = float(np.min(arr[:, 0]))
-            y1 = float(np.min(arr[:, 1]))
+            y1 = max(0.0, float(np.min(arr[:, 1])) - pad_v)
             x2 = float(np.max(arr[:, 0]))
-            y2 = float(np.max(arr[:, 1]))
+            y2 = min(float(crop_h), float(np.max(arr[:, 1])) - pad_v)
             bh = y2 - y1
             bw = x2 - x1
             if bh < min_box_h or bw < 8.0:
                 continue
-            # Ignore half-sliced lines touching top/bottom ROI boundary (e.g. clipped Chinese sub below ROI)
-            touches_top_or_bot = (y1 <= 3.0) or (y2 >= crop_h - 3.0)
-            if touches_top_or_bot and bh < border_clip_min_h:
+            touches_top = y1 <= 3.0
+            touches_bot = y2 >= crop_h - 3.0
+            if (touches_top or touches_bot) and bh < border_clip_min_h:
                 continue
             yc = 0.5 * (y1 + y2)
-            raw_rects.append((yc, bh, x1, y1, x2, y2))
+            rect = (yc, bh, x1, y1, x2, y2)
+            # In tall ROI strips (>= 75px), boxes spanning top-to-bottom are almost always
+            # background snow/horses/clothing; keep them only if no interior boxes exist.
+            if touches_top and touches_bot and crop_h >= 75:
+                full_height_rects.append(rect)
+            else:
+                raw_rects.append(rect)
 
+        if not raw_rects:
+            raw_rects = full_height_rects
         if not raw_rects:
             return "", 0.0
 
-        # Group boxes belonging to the same horizontal subtitle line
+        # Group boxes by horizontal row, then merge only closely adjacent same-height boxes
+        # so nearby background blobs (armor/embroidery/trees) never swallow a real subtitle.
         raw_rects.sort(key=lambda r: r[0])
-        line_groups: list[list[tuple[float, float, float, float, float, float]]] = [[raw_rects[0]]]
+        row_groups: list[list[tuple[float, float, float, float, float, float]]] = [[raw_rects[0]]]
         for rect in raw_rects[1:]:
-            prev_yc = line_groups[-1][0][0]
-            prev_bh = line_groups[-1][0][1]
+            prev_yc = row_groups[-1][0][0]
+            prev_bh = row_groups[-1][0][1]
             if abs(rect[0] - prev_yc) <= 0.55 * max(prev_bh, rect[1]):
-                line_groups[-1].append(rect)
+                row_groups[-1].append(rect)
             else:
-                line_groups.append([rect])
+                row_groups.append([rect])
 
         recognized_lines: list[str] = []
         scores: list[float] = []
 
-        for grp in line_groups:
-            gx1 = min(r[2] for r in grp)
-            gy1 = min(r[3] for r in grp)
-            gx2 = max(r[4] for r in grp)
-            gy2 = max(r[5] for r in grp)
-            gh = max(8.0, gy2 - gy1)
+        for r_grp in row_groups:
+            r_grp.sort(key=lambda r: r[2])  # left-to-right by x1
+            x_clusters: list[list[tuple[float, float, float, float, float, float]]] = [[r_grp[0]]]
+            for rect in r_grp[1:]:
+                prev_rect = x_clusters[-1][-1]
+                prev_x2 = max(r[4] for r in x_clusters[-1])
+                min_bh = min(prev_rect[1], rect[1])
+                max_bh = max(prev_rect[1], rect[1])
+                height_ratio = min_bh / max(1.0, max_bh)
+                if (rect[2] - prev_x2) <= 1.0 * min_bh and height_ratio >= 0.65:
+                    x_clusters[-1].append(rect)
+                else:
+                    x_clusters.append([rect])
 
-            # Slight top/bottom margin (+8% top, +4% bottom) on top of unclip_ratio=1.6
-            # keeps character height optimal (~54-56px -> 32px) while preserving top diacritics
-            pad_top = int(round(0.08 * gh))
-            pad_bot = int(round(0.04 * gh))
-            pad_x = int(round(0.12 * gh))
-            ix1 = max(0, int(np.floor(gx1)) - pad_x)
-            iy1 = max(0, int(np.floor(gy1)) - pad_top)
-            ix2 = min(crop_w, int(np.ceil(gx2)) + pad_x)
-            iy2 = min(crop_h, int(np.ceil(gy2)) + pad_bot)
+            row_texts: list[str] = []
+            row_scores: list[float] = []
+            for grp in x_clusters:
+                gx1 = min(r[2] for r in grp)
+                gy1 = min(r[3] for r in grp)
+                gx2 = max(r[4] for r in grp)
+                gy2 = max(r[5] for r in grp)
+                gh = max(8.0, gy2 - gy1)
 
-            if ix2 - ix1 < 10 or iy2 - iy1 < 8:
-                continue
+                pad_top = int(round(0.08 * gh))
+                pad_bot = int(round(0.04 * gh))
+                pad_x = int(round(0.12 * gh))
+                ix1 = max(0, int(np.floor(gx1)) - pad_x)
+                iy1 = max(0, int(np.floor(gy1)) - pad_top)
+                ix2 = min(crop_w, int(np.ceil(gx2)) + pad_x)
+                iy2 = min(crop_h, int(np.ceil(gy2)) + pad_bot)
 
-            line_strip = bgr_crop[iy1:iy2, ix1:ix2]
-            txt, conf = self._vi_rec.recognize_line(line_strip)
-            # Use slightly higher floor for CTC char probability to filter non-Vietnamese stroke noise
-            effective_min_conf = max(min_confidence, 0.62)
-            if txt and conf >= effective_min_conf:
-                recognized_lines.append(txt)
-                scores.append(conf)
+                if ix2 - ix1 < 10 or iy2 - iy1 < 8:
+                    continue
+
+                line_strip = bgr_crop[iy1:iy2, ix1:ix2]
+                txt, conf = self._vi_rec.recognize_line(line_strip)
+                if txt and conf >= effective_min_conf:
+                    row_texts.append(txt)
+                    row_scores.append(conf)
+
+            if row_texts:
+                recognized_lines.append(" ".join(row_texts))
+                scores.extend(row_scores)
 
         if not recognized_lines:
             return "", 0.0
         avg_conf = float(sum(scores) / len(scores))
         return "\n".join(recognized_lines).strip(), avg_conf
+
+    def _recognize_vietnamese_crop(
+        self,
+        bgr_crop: np.ndarray,
+        min_confidence: float,
+    ) -> tuple[str, float]:
+        """Detect text boxes on GPU via RapidOCR, cluster cleanly, and recognize with AsterNet."""
+        assert self._engine is not None and self._vi_rec is not None
+        crop_h, crop_w = bgr_crop.shape[:2]
+        effective_min_conf = max(min_confidence, 0.62)
+
+        # Fast path: run DBNet directly without vertical padding (~2x faster on DirectML GPU)
+        det_out = self._engine(bgr_crop, use_det=True, use_cls=False, use_rec=False, unclip_ratio=1.6)
+        boxes = getattr(det_out, "boxes", None)
+        if boxes is not None and len(boxes) > 0:
+            txt, conf = self._extract_vi_lines_from_boxes(bgr_crop, boxes, 0, effective_min_conf)
+            if txt:
+                return txt, conf
+
+        # Fallback for ultra-wide thin banners where a tiny 1-word subtitle (e.g. "Giết")
+        # was swallowed by full-height background boxes in unpadded DBNet: only trigger when
+        # center band has dense bright text pixels AND dark outline strokes (skips empty scenes!).
+        if (crop_w / float(max(1, crop_h))) > 5.0:
+            center_band = bgr_crop[int(0.15 * crop_h) : int(0.85 * crop_h), int(0.32 * crop_w) : int(0.68 * crop_w)]
+            if center_band.size > 0:
+                gray_c = cv2.cvtColor(center_band, cv2.COLOR_BGR2GRAY)
+                bright_ratio = float(np.count_nonzero(gray_c >= 225)) / float(gray_c.size)
+                if 0.015 <= bright_ratio <= 0.65 and int(np.min(gray_c)) <= 60:
+                    sobel_c = cv2.convertScaleAbs(cv2.Sobel(gray_c, cv2.CV_16S, 1, 0, ksize=3))
+                    if (float(np.count_nonzero(sobel_c > 80)) / float(sobel_c.size)) >= 0.03:
+                        # Zoom into center 60% width + 48px vertical padding so DBNet sees 1-word cues clearly
+                        sub_crop = bgr_crop[:, int(0.20 * crop_w) : int(0.80 * crop_w)]
+                        pad_v = 48
+                        padded = cv2.copyMakeBorder(sub_crop, pad_v, pad_v, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+                        det_pad = self._engine(padded, use_det=True, use_cls=False, use_rec=False, unclip_ratio=1.6)
+                        pad_boxes = getattr(det_pad, "boxes", None)
+                        if pad_boxes is not None and len(pad_boxes) > 0:
+                            return self._extract_vi_lines_from_boxes(sub_crop, pad_boxes, pad_v, effective_min_conf)
+
+        return "", 0.0
 
     def recognize_crop(
         self,

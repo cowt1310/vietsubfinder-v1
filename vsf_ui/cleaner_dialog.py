@@ -237,7 +237,7 @@ class SubtitleCleanerDialog(QDialog):
         self.spin_merge_gap = QSpinBox()
         self.spin_merge_gap.setRange(200, 3000)
         self.spin_merge_gap.setSingleStep(100)
-        self.spin_merge_gap.setValue(1000)
+        self.spin_merge_gap.setValue(1500)
         self.spin_merge_gap.setSuffix(" ms")
         self.spin_merge_gap.setFixedWidth(96)
         merge_row.addWidget(self.chk_merge_dups, 1)

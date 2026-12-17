@@ -28,7 +28,7 @@ class CleanOptions:
     preserve_gibberish_for_vision: bool = False
     strip_noise_chars: bool = True
     merge_duplicates: bool = True
-    max_merge_gap_ms: int = 1000
+    max_merge_gap_ms: int = 1500
     merge_similarity: float = 0.72
 
 

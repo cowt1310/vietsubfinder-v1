@@ -293,3 +293,29 @@ def test_pyside6_main_window_offscreen(tmp_path: Path) -> None:
     win.close()
     assert app is not None
 
+
+def test_detector_preserves_static_subtitle_under_heavy_moving_background(tmp_path: Path) -> None:
+    """Regression test: temporal static mask must keep static subtitles even when background scrolls every frame."""
+    from vsf_core.detector import detect_subtitle_segments
+
+    vid_path = tmp_path / "moving_bg.mp4"
+    fps = 16.0
+    w, h = 960, 480
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for i in range(48):  # 3.0s; subtitle visible from 0.5s..2.25s while high-contrast bars scroll fast behind it
+        frame = np.full((h, w, 3), (35, 40, 45), dtype=np.uint8)
+        shift = (i * 27) % 120
+        for x in range(-120 + shift, w, 120):
+            cv2.rectangle(frame, (x, 300), (x + 28, 460), (210, 200, 190), -1)
+        if 8 <= i < 36:
+            cv2.putText(frame, "TEST SUBTITLE", (270, 410), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (10, 10, 10), 7, cv2.LINE_AA)
+            cv2.putText(frame, "TEST SUBTITLE", (270, 410), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (255, 255, 255), 3, cv2.LINE_AA)
+        writer.write(frame)
+    writer.release()
+
+    cfg = ScanConfig(roi=ROIBox(0.05, 0.72, 0.95, 0.95), sample_fps=8.0, min_duration_ms=240)
+    segs = detect_subtitle_segments(vid_path, cfg)
+    assert any(
+        s.start_ms <= 900 and s.end_ms >= 1800 for s in segs
+    ), f"Missed static subtitle on moving bg: {[(s.start_ms, s.end_ms) for s in segs]}"
+

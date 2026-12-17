@@ -70,7 +70,8 @@ class CropInspectorWidget(QFrame):
         self.btn_next.clicked.connect(lambda: self.navigateRequested.emit(1))
 
         self.btn_del = QPushButton("🗑")
-        self.btn_del.setFixedSize(32, 26)
+        self.btn_del.setFixedSize(34, 28)
+        self.btn_del.setStyleSheet("padding: 0px; font-size: 13px;")
         self.btn_del.setToolTip("Xóa dòng phụ đề đang đối chiếu")
         self.btn_del.setEnabled(False)
         self.btn_del.clicked.connect(self._on_delete_clicked)
@@ -181,3 +182,4 @@ class CropInspectorWidget(QFrame):
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._render_scaled_pixmap()
+

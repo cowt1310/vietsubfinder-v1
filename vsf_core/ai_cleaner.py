@@ -40,7 +40,7 @@ Nhiệm vụ của bạn là sửa lỗi nhận diện chữ (OCR) cho danh sác
 [{"id": 1, "text": "..."}, ...]
 
 Quy tắc bắt buộc:
-1. Chỉ sửa lỗi OCR: lỗi sai dấu thanh tiếng Việt (ví dụ "Khống hổ" -> "Không hổ", "Chầm Vương" -> "Châm Vương"), lỗi dính từ ("ôngmộtcở hội rattầy" -> "ông một cơ hội ra tay"), lỗi nhầm ký tự ("VậM" -> "Vậy", "cô ấg" -> "cô ấy"), ký tự rác thừa.
+1. Chỉ sửa lỗi OCR: lỗi sai dấu thanh tiếng Việt (ví dụ "Khống hổ" -> "Không hổ", "Chầm Vương" -> "Châm Vương"), lỗi nuốt/thiếu phụ âm cuối hoặc sai cụm từ cố định (ví dụ "cỏ con" -> "cỏn con", "bản lĩ" -> "bản lĩnh"), lỗi dính từ ("ôngmộtcở hội rattầy" -> "ông một cơ hội ra tay"), lỗi nhầm ký tự ("VậM" -> "Vậy", "cô ấg" -> "cô ấy"), ký tự rác thừa.
 2. GIỮ NGUYÊN ý nghĩa, văn phong nhân vật và giữ nguyên ngôn ngữ gốc (không dịch sang ngôn ngữ khác).
 3. Nếu một dòng hoàn toàn là rác OCR vô nghĩa không thể hiểu hoặc là dòng credit/watermark web phim, đặt "drop": true và "text": "".
 4. KHÔNG được thêm, bớt hay đổi số "id". Trả về ĐÚNG số lượng phần tử và đúng từng "id".

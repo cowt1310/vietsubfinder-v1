@@ -64,6 +64,7 @@ def read_frame_at_ms(video_path: str | Path, target_ms: int) -> np.ndarray | Non
 
 
 _DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 3))
+_FINE_DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 2))
 _OPEN_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
 
 
@@ -92,15 +93,46 @@ def compute_stroke_mask(bgr_crop: np.ndarray) -> tuple[np.ndarray, float]:
     return dilated, density
 
 
+def _compute_fine_stroke_mask(bgr_crop: np.ndarray) -> tuple[np.ndarray, float]:
+    """
+    Compute tight 3x2-dilated vertical stroke mask so temporal intersection
+    erases moving backgrounds while still separating back-to-back different sentences!
+    """
+    gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape[:2]
+    if w > 960:
+        scale = 960.0 / w
+        gray = cv2.resize(gray, (960, max(16, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
+
+    sobel_x = cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3)
+    abs_x = cv2.convertScaleAbs(sobel_x)
+
+    _, binary = cv2.threshold(abs_x, 72, 255, cv2.THRESH_BINARY)
+    cleaned = cv2.morphologyEx(binary, cv2.MORPH_OPEN, _OPEN_KERNEL)
+    density = float(np.count_nonzero(cleaned)) / float(cleaned.size)
+    fine = cv2.dilate(cleaned, _FINE_DILATE_KERNEL, iterations=1)
+    return fine, density
+
+
 def mask_iou(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
     """Compute Intersection-over-Union between two uint8 binary masks."""
+    return _mask_similarity(mask_a, mask_b)[0]
+
+
+def _mask_similarity(mask_a: np.ndarray, mask_b: np.ndarray) -> tuple[float, float]:
+    """Return (IoU, containment) between two uint8 binary stroke masks."""
     if mask_a.shape != mask_b.shape:
         mask_b = cv2.resize(mask_b, (mask_a.shape[1], mask_a.shape[0]), interpolation=cv2.INTER_NEAREST)
     inter = int(np.count_nonzero(cv2.bitwise_and(mask_a, mask_b)))
     if inter == 0:
-        return 0.0
-    union = int(np.count_nonzero(cv2.bitwise_or(mask_a, mask_b)))
-    return float(inter) / float(union) if union > 0 else 0.0
+        return 0.0, 0.0
+    area_a = int(np.count_nonzero(mask_a))
+    area_b = int(np.count_nonzero(mask_b))
+    union = area_a + area_b - inter
+    iou = float(inter) / float(union) if union > 0 else 0.0
+    min_area = min(area_a, area_b)
+    contain = float(inter) / float(min_area) if min_area > 0 else 0.0
+    return iou, contain
 
 
 def _strip_border_components(raw_fg: np.ndarray) -> np.ndarray:
@@ -355,6 +387,15 @@ def iter_subtitle_segments(
     active_ref_mask: np.ndarray | None = None
     active_frames: list[np.ndarray] = []
 
+    prev_raw_mask: np.ndarray | None = None
+    prev_crop: np.ndarray | None = None
+    prev_ms: int = start_ms
+
+    # Static fine-stroke density floor (allows even short 1-word subtitles like "Vâng", "Giết", "Thần")
+    raw_density_thr = min(config.edge_density_threshold, 0.012)
+    static_density_thr = min(config.edge_density_threshold * 0.45, 0.006)
+    max_segment_ms = 2400
+
     def build_segment(final_end_ms: int) -> CandidateSegment | None:
         nonlocal active_start_ms, active_ref_mask, active_frames
         seg: CandidateSegment | None = None
@@ -399,39 +440,54 @@ def iter_subtitle_segments(
                 break
 
             crop = frame[y1:y2, x1:x2]
-            stroke_mask, density = compute_stroke_mask(crop)
+            stroke_mask, raw_density = _compute_fine_stroke_mask(crop)
             processed_samples += 1
 
-            has_text = density >= config.edge_density_threshold
-
-            if not has_text:
-                if active_start_ms is not None:
-                    seg = build_segment(curr_ms)
-                    if seg is not None:
-                        yield seg
+            if prev_raw_mask is None:
+                prev_raw_mask = stroke_mask
+                prev_crop = crop.copy()
+                prev_ms = curr_ms
             else:
-                if active_start_ms is None:
-                    active_start_ms = curr_ms
-                    active_last_ms = curr_ms
-                    active_ref_mask = stroke_mask
-                    active_frames = [crop.copy()]
-                else:
-                    iou = mask_iou(active_ref_mask, stroke_mask)  # type: ignore[arg-type]
-                    similarity_threshold = max(0.25, 1.0 - config.frame_change_threshold)
-                    if iou < similarity_threshold:
-                        seg = build_segment(curr_ms)
+                # Temporal intersection S_fine(t) = M_fine(t-1) & M_fine(t) strips moving background
+                # edges while keeping crisp glyph-level subtitle strokes locked in place!
+                static_mask = cv2.bitwise_and(prev_raw_mask, stroke_mask)
+                static_density = float(np.count_nonzero(static_mask)) / float(static_mask.size)
+                has_text = (raw_density >= raw_density_thr) and (static_density >= static_density_thr)
+
+                if not has_text:
+                    if active_start_ms is not None:
+                        seg = build_segment(prev_ms + step_ms)
                         if seg is not None:
                             yield seg
-                        active_start_ms = curr_ms
+                else:
+                    if active_start_ms is None:
+                        active_start_ms = prev_ms
                         active_last_ms = curr_ms
-                        active_ref_mask = stroke_mask
-                        active_frames = [crop.copy()]
+                        active_ref_mask = static_mask
+                        active_frames = [prev_crop.copy(), crop.copy()] if prev_crop is not None else [crop.copy()]
                     else:
-                        active_last_ms = curr_ms
-                        if len(active_frames) < 9:
-                            active_frames.append(crop.copy())
-                        if len(active_frames) == 2:
-                            active_ref_mask = stroke_mask
+                        s_iou, _ = _mask_similarity(active_ref_mask, static_mask)  # type: ignore[arg-type]
+                        too_long = (curr_ms - active_start_ms) >= max_segment_ms
+                        iou_floor = max(0.35, 0.62 - max(0.0, config.frame_change_threshold - 0.25) * 0.5)
+                        is_same = (not too_long) and (s_iou >= iou_floor)
+                        if not is_same:
+                            seg = build_segment(curr_ms)
+                            if seg is not None:
+                                yield seg
+                            active_start_ms = prev_ms if too_long else curr_ms
+                            active_last_ms = curr_ms
+                            active_ref_mask = static_mask
+                            active_frames = [crop.copy()]
+                        else:
+                            active_last_ms = curr_ms
+                            if len(active_frames) < 9:
+                                active_frames.append(crop.copy())
+                            if len(active_frames) == 3:
+                                active_ref_mask = static_mask
+
+                prev_raw_mask = stroke_mask
+                prev_crop = crop.copy()
+                prev_ms = curr_ms
 
             if progress_cb and (processed_samples % 6 == 0):
                 elapsed = max(1e-3, time.perf_counter() - t0)
