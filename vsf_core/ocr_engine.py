@@ -170,7 +170,9 @@ class SubtitleOCREngine:
 
                 line_strip = bgr_crop[iy1:iy2, ix1:ix2]
                 txt, conf = self._vi_rec.recognize_line(line_strip)
-                if txt and conf >= effective_min_conf:
+                # Require stricter confidence on tiny 1-2 char fragments to reject background ticks
+                box_min_conf = max(effective_min_conf, 0.65) if len(txt.strip()) <= 2 else effective_min_conf
+                if txt and conf >= box_min_conf:
                     row_texts.append(txt)
                     row_scores.append(conf)
 
@@ -191,7 +193,7 @@ class SubtitleOCREngine:
         """Detect text boxes on GPU via RapidOCR, cluster cleanly, and recognize with AsterNet."""
         assert self._engine is not None and self._vi_rec is not None
         crop_h, crop_w = bgr_crop.shape[:2]
-        effective_min_conf = max(min_confidence, 0.62)
+        effective_min_conf = max(min_confidence, 0.60)
 
         # Fast path: run DBNet directly without vertical padding (~2x faster on DirectML GPU)
         det_out = self._engine(bgr_crop, use_det=True, use_cls=False, use_rec=False, unclip_ratio=1.6)
@@ -203,15 +205,18 @@ class SubtitleOCREngine:
 
         # Fallback for ultra-wide thin banners where a tiny 1-word subtitle (e.g. "Giết")
         # was swallowed by full-height background boxes in unpadded DBNet: only trigger when
-        # center band has dense bright text pixels AND dark outline strokes (skips empty scenes!).
+        # center band has crisp bright-core pixels directly bordered by a dark outline!
         if (crop_w / float(max(1, crop_h))) > 5.0:
             center_band = bgr_crop[int(0.15 * crop_h) : int(0.85 * crop_h), int(0.32 * crop_w) : int(0.68 * crop_w)]
             if center_band.size > 0:
                 gray_c = cv2.cvtColor(center_band, cv2.COLOR_BGR2GRAY)
-                bright_ratio = float(np.count_nonzero(gray_c >= 225)) / float(gray_c.size)
-                if 0.015 <= bright_ratio <= 0.65 and int(np.min(gray_c)) <= 60:
-                    sobel_c = cv2.convertScaleAbs(cv2.Sobel(gray_c, cv2.CV_16S, 1, 0, ksize=3))
-                    if (float(np.count_nonzero(sobel_c > 80)) / float(sobel_c.size)) >= 0.03:
+                bright_mask = (gray_c >= 230).astype(np.uint8)
+                bright_ratio = float(np.count_nonzero(bright_mask)) / float(gray_c.size)
+                if 0.012 <= bright_ratio <= 0.45:
+                    dark_mask = gray_c <= 60
+                    outline_contact = cv2.dilate(bright_mask, np.ones((5, 5), np.uint8)) > 0
+                    contact_ratio = float(np.count_nonzero(outline_contact & dark_mask)) / float(gray_c.size)
+                    if contact_ratio >= 0.006:
                         # Zoom into center 60% width + 48px vertical padding so DBNet sees 1-word cues clearly
                         sub_crop = bgr_crop[:, int(0.20 * crop_w) : int(0.80 * crop_w)]
                         pad_v = 48

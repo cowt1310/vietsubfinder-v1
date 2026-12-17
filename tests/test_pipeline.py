@@ -345,3 +345,108 @@ def test_kmeans_preserves_both_lines_of_asymmetric_two_line_vietnamese_subtitle(
     assert "Côn Luân Tiên Cung" in txt, f"Line 2 was erased by K-Means: {txt!r}"
     assert conf > 0.85
 
+
+def test_detector_never_shreds_short_subtitle_on_unstable_panning_background(tmp_path: Path) -> None:
+    """Regression test: rapid panning background must NOT shred a continuous short subtitle into dropped <240ms chunks."""
+    vid_path = tmp_path / "panning_short_sub.mp4"
+    fps = 25.0
+    w, h = 960, 480
+    font = _get_vi_font(34)
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for i in range(60):  # 2.4s; short subtitle "Các vị" appears 0.60s..1.48s (880ms)
+        # Rapidly shifting high-contrast vertical stripes spanning the entire ROI
+        frame = np.full((h, w, 3), (38, 42, 50), dtype=np.uint8)
+        offset = (i * 19) % 48
+        for x in range(-48 + offset, w, 48):
+            cv2.rectangle(frame, (x, 320), (x + 14, 470), (195, 185, 175), -1)
+        if 15 <= i < 37:
+            pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            draw = ImageDraw.Draw(pil_img)
+            txt = "Các vị"
+            bbox = draw.textbbox((0, 0), txt, font=font)
+            tx = (w - (bbox[2] - bbox[0])) // 2
+            ty = 385
+            for ox, oy in ((-3, 0), (3, 0), (0, -3), (0, 3), (-2, -2), (2, 2)):
+                draw.text((tx + ox, ty + oy), txt, font=font, fill=(0, 0, 0))
+            draw.text((tx, ty), txt, font=font, fill=(255, 255, 255))
+            frame = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+        writer.write(frame)
+    writer.release()
+
+    cfg = ScanConfig(roi=ROIBox(0.05, 0.72, 0.95, 0.96), sample_fps=8.0, language="vi", prefer_gpu=True)
+    entries = run_extraction_pipeline(vid_path, cfg)
+    assert any("các vị" in e.text.lower() for e in entries), f"Short subtitle was shredded/missed: {entries}"
+
+
+def test_detector_splits_center_subtitle_inside_static_side_credits(tmp_path: Path) -> None:
+    """Regression test: static side opening credits must NOT swallow a subtitle appearing in the center."""
+    vid_path = tmp_path / "static_side_credits.mp4"
+    fps = 24.0
+    w, h = 960, 480
+    font_sub = _get_vi_font(32)
+    font_cred = _get_vi_font(26)
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for i in range(96):  # 4.0s; static credits on left & right the entire time; center sub 1.5s..2.8s
+        frame = np.full((h, w, 3), (36, 40, 48), dtype=np.uint8)
+        pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(pil_img)
+        # Permanent static side credits inside ROI (left 6..19% and right 81..94%)
+        for lx in (65, 795):
+            for ly, label in ((355, "CREDITS"), (395, "STUDIO")):
+                draw.text((lx, ly), label, font=font_cred, fill=(245, 245, 245))
+        if 36 <= i < 68:
+            txt = "Sắp có rượu có thịt rồi"
+            bbox = draw.textbbox((0, 0), txt, font=font_sub)
+            tx = (w - (bbox[2] - bbox[0])) // 2
+            ty = 380
+            for ox, oy in ((-3, 0), (3, 0), (0, -3), (0, 3), (-2, -2), (2, 2)):
+                draw.text((tx + ox, ty + oy), txt, font=font_sub, fill=(0, 0, 0))
+            draw.text((tx, ty), txt, font=font_sub, fill=(255, 255, 255))
+        frame = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+        writer.write(frame)
+    writer.release()
+
+    cfg = ScanConfig(roi=ROIBox(0.05, 0.72, 0.95, 0.94), sample_fps=8.0, language="vi", prefer_gpu=True)
+    entries = run_extraction_pipeline(vid_path, cfg)
+    assert any("rượu" in e.text.lower() or "thịt" in e.text.lower() for e in entries), (
+        f"Center subtitle was swallowed by static side credits: {entries}"
+    )
+
+
+def test_pipeline_complementary_raw_kmeans_fallback_rescues_degraded_ocr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Regression test: if primary OCR degrades or returns empty, pipeline must fall back between Raw <-> K-Means."""
+    from vsf_core.models import CandidateSegment
+    import vsf_core.pipeline as pipe_mod
+
+    # Build a valid dark-outlined white subtitle crop (passes outlined signature)
+    bgr = np.full((90, 640, 3), (45, 50, 58), dtype=np.uint8)
+    pil_img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img)
+    font = _get_vi_font(34)
+    for ox, oy in ((-3, 0), (3, 0), (0, -3), (0, 3)):
+        draw.text((210 + ox, 24 + oy), "Võ thần", font=font, fill=(0, 0, 0))
+    draw.text((210, 24), "Võ thần", font=font, fill=(255, 255, 255))
+    raw_crop = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+
+    seg = CandidateSegment(start_ms=1000, end_ms=1400, frame_crop_bgr=raw_crop, raw_crop_bgr=raw_crop)
+    monkeypatch.setattr(pipe_mod, "iter_subtitle_segments", lambda **_kw: iter([seg]))
+
+    class _FakeOCR:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def recognize_crop(self, img, min_confidence=0.45):
+            self.calls += 1
+            # First call (raw) returns empty/single-char artifact; second call (K-Means) returns clean text!
+            if self.calls == 1:
+                return "", 0.0
+            return "Võ thần", 0.98
+
+    fake_ocr = _FakeOCR()
+    cfg = ScanConfig(language="vi", use_kmeans_filter=False)
+    entries = run_extraction_pipeline(tmp_path / "dummy.mp4", cfg, ocr_engine=fake_ocr)  # type: ignore[arg-type]
+    assert fake_ocr.calls == 2
+    assert len(entries) == 1
+    assert entries[0].text == "Võ thần"
+
+

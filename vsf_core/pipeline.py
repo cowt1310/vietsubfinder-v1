@@ -7,8 +7,10 @@ from pathlib import Path
 import re
 from typing import Callable
 import cv2
+import numpy as np
 
-from vsf_core.detector import iter_subtitle_segments
+from vsf_core.cleaner import strip_vietnamese_accents, vietnamese_cleanliness_score
+from vsf_core.detector import apply_kmeans_text_filter, iter_subtitle_segments
 from vsf_core.models import ScanConfig, SubtitleEntry, ms_to_srt_timestamp
 from vsf_core.ocr_engine import SubtitleOCREngine
 from vsf_core.vision_cleaner import encode_crop_jpeg
@@ -40,6 +42,8 @@ def are_texts_equivalent(text_a: str, text_b: str, threshold: float = 0.85) -> b
         return True
     if min(len(na), len(nb)) <= 2:
         return False
+    if min(len(na), len(nb)) >= 4 and strip_vietnamese_accents(na) == strip_vietnamese_accents(nb):
+        return True
     return SequenceMatcher(None, na, nb).ratio() >= threshold
 
 
@@ -83,6 +87,38 @@ def merge_consecutive_subtitles(
                 )
             )
     return merged
+
+
+def _ocr_quality_score(text: str, conf: float, language: str) -> float:
+    """Rank two OCR reads of the same crop so cleaner Vietnamese beats noisy gibberish."""
+    cleaned = text.strip()
+    if not cleaned:
+        return 0.0
+    if language == "vi":
+        cleanliness = vietnamese_cleanliness_score(cleaned)
+        # Mild bonus for multi-character real words over 1-2 char artifacts like "-p" or '"'
+        len_bonus = 0.08 if len(cleaned) >= 4 else 0.0
+        return (conf * (0.35 + 0.65 * cleanliness)) + len_bonus
+    return conf
+
+
+def _has_outlined_subtitle_signature(bgr_crop: np.ndarray) -> bool:
+    """Fast (~0.1ms) check: bright white glyph core directly bordered by a dark outline in center band."""
+    if bgr_crop is None or bgr_crop.size == 0:
+        return False
+    h, w = bgr_crop.shape[:2]
+    band = bgr_crop[int(0.12 * h) : int(0.90 * h), int(0.15 * w) : int(0.85 * w)]
+    if band.size == 0:
+        return False
+    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    bright = (gray >= 225).astype(np.uint8)
+    bright_ratio = float(np.count_nonzero(bright)) / float(gray.size)
+    if not (0.005 <= bright_ratio <= 0.45):
+        return False
+    dark = gray <= 65
+    ring = cv2.dilate(bright, np.ones((5, 5), np.uint8)) > 0
+    contact_ratio = float(np.count_nonzero(ring & dark)) / float(gray.size)
+    return contact_ratio >= 0.005
 
 
 def run_extraction_pipeline(
@@ -139,6 +175,36 @@ def run_extraction_pipeline(
                 seg.frame_crop_bgr,
                 min_confidence=config.min_ocr_confidence,
             )
+
+            # Complementary Raw <-> K-Means fallback on failed or degraded reads so neither
+            # K-Means over-stripping nor cluttered raw backgrounds can corrupt/drop a subtitle.
+            raw_color_src = seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
+            if raw_color_src is not None:
+                alt_img = None
+                degraded = (
+                    bool(text)
+                    and (
+                        conf < 0.80
+                        or len(text.strip()) <= 2
+                        or (config.language == "vi" and vietnamese_cleanliness_score(text) < 0.65)
+                    )
+                )
+                if config.use_kmeans_filter:
+                    if (not text) or degraded:
+                        alt_img = raw_color_src
+                elif degraded or ((not text) and _has_outlined_subtitle_signature(raw_color_src)):
+                    alt_img = apply_kmeans_text_filter(raw_color_src, config.kmeans_clusters)
+
+                if alt_img is not None:
+                    alt_text, alt_conf = engine.recognize_crop(
+                        alt_img,
+                        min_confidence=config.min_ocr_confidence,
+                    )
+                    if _ocr_quality_score(alt_text, alt_conf, config.language) > _ocr_quality_score(
+                        text, conf, config.language
+                    ):
+                        text, conf = alt_text, alt_conf
+
             if not text:
                 continue
 
@@ -154,7 +220,9 @@ def run_extraction_pipeline(
         ):
             last = results[-1]
             last.end_ms = max(last.end_ms, seg.end_ms)
-            if conf > last.confidence:
+            if _ocr_quality_score(text, conf, config.language) > _ocr_quality_score(
+                last.text, last.confidence, config.language
+            ):
                 last.text = text
                 last.confidence = conf
                 if crop_jpeg is not None:
