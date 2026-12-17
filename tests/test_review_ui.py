@@ -1,0 +1,127 @@
+"""Headless PySide6 tests for live CropInspectorWidget, SubtitleReviewDialog, and HTML QC export."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import cv2
+import numpy as np
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from vsf_core.models import SubtitleEntry
+from vsf_core.vision_cleaner import encode_crop_jpeg
+from vsf_ui.main_window import MainWindow
+from vsf_ui.review_dialog import SubtitleReviewDialog, export_visual_qc_html
+
+
+def _make_jpg(label: str) -> bytes:
+    img = np.full((60, 480, 3), (30, 45, 65), dtype=np.uint8)
+    cv2.putText(img, label, (24, 42), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+    jpg = encode_crop_jpeg(img)
+    assert jpg is not None
+    return jpg
+
+
+def test_export_visual_qc_html_embeds_base64_images(tmp_path: Path) -> None:
+    entries = [
+        SubtitleEntry(1, 1000, 2400, "Tất cả hợp lệ", 0.96, _make_jpg("LINE 1")),
+        SubtitleEntry(2, 3000, 4500, "TrẦn Ghồ <test>", 0.55, None),
+    ]
+    out_file = export_visual_qc_html(entries, tmp_path / "qc_report.html", title="Tập 238")
+    assert out_file.exists()
+    content = out_file.read_text(encoding="utf-8")
+    assert "Tập 238" in content
+    assert "data:image/jpeg;base64," in content
+    assert "Tất cả hợp lệ" in content
+    assert "TrẦn Ghồ &lt;test&gt;" in content  # Properly HTML-escaped!
+
+
+def test_main_window_live_crop_inspector_and_quick_edit() -> None:
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    j1 = _make_jpg("SUB ONE")
+    j2 = _make_jpg("SUB TWO")
+    entries = [
+        SubtitleEntry(1, 1000, 2000, "Câu số một", 0.94, j1),
+        SubtitleEntry(2, 3000, 4000, "Câu số hai", 0.72, j2),
+    ]
+
+    win = MainWindow()
+    try:
+        win.sub_table.replace_entries(entries)
+        assert win.btn_review_subs.isEnabled()
+        assert "Dòng #1/2" in win.crop_inspector.lbl_meta.text()
+        assert win.crop_inspector.txt_edit.toPlainText() == "Câu số một"
+        assert win.crop_inspector._raw_pixmap is not None
+
+        # Edit text in live inspector -> table row updates immediately
+        win.crop_inspector.txt_edit.setPlainText("Câu số một (đã sửa)")
+        assert win.sub_table.get_entry_at(0).text == "Câu số một (đã sửa)"
+
+        # Navigate next -> inspector displays row 2
+        win.crop_inspector.navigateRequested.emit(1)
+        assert "Dòng #2/2" in win.crop_inspector.lbl_meta.text()
+        assert win.crop_inspector.txt_edit.toPlainText() == "Câu số hai"
+
+        # Clicking 'Đối chiếu ảnh' with an open video must invoke SubtitleReviewDialog cleanly
+        from vsf_core.detector import VideoMetadata
+        import vsf_ui.review_dialog as rev_mod
+
+        called = {}
+        orig_exec = rev_mod.SubtitleReviewDialog.exec
+
+        def _fake_exec(self_dlg):
+            called["rows"] = self_dlg.table.rowCount()
+            called["video"] = self_dlg._video_path
+            return rev_mod.SubtitleReviewDialog.DialogCode.Rejected
+
+        rev_mod.SubtitleReviewDialog.exec = _fake_exec  # type: ignore[assignment]
+        try:
+            win._video_meta = VideoMetadata("demo.mp4", 1280, 720, 25.0, 250, 10000)
+            win.on_open_review_dialog()
+            assert called == {"rows": 2, "video": "demo.mp4"}
+        finally:
+            rev_mod.SubtitleReviewDialog.exec = orig_exec  # type: ignore[assignment]
+    finally:
+        win.close()
+
+
+def test_subtitle_review_dialog_filter_edit_delete_and_save() -> None:
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    entries = [
+        SubtitleEntry(1, 1000, 2000, "Tôi còn không nhìn rõ châm trong tay cô ấy", 0.97, _make_jpg("GOOD")),
+        SubtitleEntry(2, 3000, 4000, "Tẫt cảtkọpIệ", 0.52, _make_jpg("FIX")),
+        SubtitleEntry(3, 5000, 5600, "_/-_", 0.40, _make_jpg("DEL")),
+    ]
+
+    dlg = SubtitleReviewDialog(entries)
+    try:
+        assert dlg.table.rowCount() == 3
+        assert "Ảnh: 3" in dlg.lbl_summary.text()
+
+        # Filter to suspect lines only -> row 0 hidden, rows 1 & 2 visible
+        dlg.combo_filter.setCurrentIndex(dlg.combo_filter.findData("suspect"))
+        assert dlg.table.isRowHidden(0)
+        assert not dlg.table.isRowHidden(1)
+        assert not dlg.table.isRowHidden(2)
+
+        # Edit row 1 & mark row 2 for deletion
+        dlg._editors[1].setPlainText("Tất cả hợp lệ")
+        dlg._del_buttons[2].setChecked(True)
+        assert "Sửa: 1" in dlg.lbl_summary.text()
+        assert "Xóa: 1" in dlg.lbl_summary.text()
+
+        reviewed = dlg.reviewed_entries
+        assert len(reviewed) == 2
+        assert reviewed[0].text == "Tôi còn không nhìn rõ châm trong tay cô ấy"
+        assert reviewed[1].text == "Tất cả hợp lệ"
+        assert reviewed[1].start_ms == 3000 and reviewed[1].end_ms == 4000
+        assert reviewed[1].crop_jpeg is not None
+    finally:
+        dlg.close()

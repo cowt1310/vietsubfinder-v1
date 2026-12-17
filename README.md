@@ -17,6 +17,9 @@
     - **👁 Hybrid AI Vision (Khuyên dùng):** Lưu ngầm ảnh màu gốc siêu nhẹ trong RAM (~12 KB/câu, không xả file ra ổ cứng), tự phát hiện các câu OCR bị mờ/dính chữ/loạn ký tự rồi ghép 16 câu thành **1 tấm ảnh ghép đánh số (`#1..#16`)** gửi AI Vision nhìn thẳng ảnh màu gốc đọc chuẩn ~99% — vừa cứu được các câu nát chữ mà vẫn tiết kiệm 60–80% lượt gọi API!
     - Hỗ trợ thêm chế độ **AI Vision Toàn bộ** và **Chỉ AI Văn bản**, dán **nhiều API Key** (tự xoay vòng khi gặp `429`, tự thử lại khi `503` quá tải, tự chuyển model dự phòng), bảng **Xem trước Diff (Trước / Sau)** và nút **`↩ Hoàn tác`**.
   - **Bảo mật API Key:** Toàn bộ API Key và cấu hình lọc được lưu riêng tại `%APPDATA%\VideoSubFinderModern\settings.json`, tuyệt đối không lưu vào thư mục code / Git.
+- **🔍 Đối Chiếu Ảnh Gốc & Kiểm Tra Phụ Đề (Visual QC):**
+  - **Khung đối chiếu trực tiếp dưới bảng chính:** Nhấp chuột hoặc bấm `↑ / ↓` lướt từng dòng phụ đề để xem ngay dải ảnh màu gốc tương ứng, gõ sửa trực tiếp rồi nhấn `Enter` tự nhảy sang câu tiếp theo.
+  - **Cửa sổ `🔍 Đối chiếu ảnh` toàn màn hình:** Hiển thị song song nhiều dòng phụ đề kèm ảnh màu gốc đã chụp, hỗ trợ lọc nhanh câu nghi ngờ/đã sửa, đánh dấu xóa an toàn (có **`↩ Hoàn tác`**) và **xuất báo cáo `.HTML` đối chiếu ảnh** mở bằng trình duyệt.
 - **Giao diện trực quan:** Kéo thả video vào khung xem, nắm kéo 4 góc hộp màu xanh để chọn vùng dò phụ đề, xem phụ đề nhảy trực tiếp lên bảng theo thời gian thực, bấm vào dòng bất kỳ để tua video kiểm tra và nhấp đúp sửa chữ ngay trên bảng.
 
 ---

@@ -40,7 +40,10 @@ from vsf_core.models import (
 )
 from vsf_core.ocr_engine import SubtitleOCREngine, detect_compute_provider
 from vsf_core.pipeline import run_extraction_pipeline
+from vsf_core.vision_cleaner import encode_crop_jpeg
 from vsf_ui.cleaner_dialog import SubtitleCleanerDialog
+from vsf_ui.crop_inspector import CropInspectorWidget
+from vsf_ui.review_dialog import SubtitleReviewDialog
 from vsf_ui.subtitle_table import SubtitleTableWidget
 from vsf_ui.video_canvas import VideoCanvasWidget
 
@@ -111,6 +114,7 @@ class MainWindow(QMainWindow):
 
         self._video_meta: VideoMetadata | None = None
         self._preview_cap: cv2.VideoCapture | None = None
+        self._last_preview_frame = None
         self._current_ms: int = 0
         self._trim_start_ms: int = 0
         self._trim_end_ms: int = 0
@@ -307,23 +311,39 @@ class MainWindow(QMainWindow):
         right_layout.setSpacing(10)
 
         table_header = QHBoxLayout()
+        table_header.setSpacing(6)
         self.lbl_sub_count = QLabel("Danh sách phụ đề (0 dòng)")
         self.lbl_sub_count.setObjectName("SectionTitle")
 
         self.txt_filter = QLineEdit()
         self.txt_filter.setPlaceholderText("🔍 Tìm nhanh...")
-        self.txt_filter.setMaximumWidth(160)
+        self.txt_filter.setMaximumWidth(155)
         self.txt_filter.textChanged.connect(self._on_filter_changed)
 
         self.btn_clean_subs = QPushButton("✨ Lọc rác && AI")
         self.btn_clean_subs.setObjectName("PrimaryBtn")
         self.btn_clean_subs.setEnabled(False)
-        self.btn_clean_subs.setToolTip("Lọc dòng rác OCR, gộp câu trùng và chuẩn hóa chính tả bằng AI")
+        self.btn_clean_subs.setToolTip("Lọc dòng rác OCR, gộp câu trùng và chuẩn hóa bằng Hybrid AI Vision")
         self.btn_clean_subs.clicked.connect(self.on_open_cleaner_dialog)
+
+        self.btn_review_subs = QPushButton("🔍 Đối chiếu ảnh")
+        self.btn_review_subs.setEnabled(False)
+        self.btn_review_subs.setToolTip("Mở bảng đối chiếu song song ảnh gốc & phụ đề cho nhiều câu cùng lúc")
+        self.btn_review_subs.clicked.connect(self.on_open_review_dialog)
+
+        table_header.addWidget(self.lbl_sub_count)
+        table_header.addStretch(1)
+        table_header.addWidget(self.txt_filter)
+        table_header.addWidget(self.btn_clean_subs)
+        table_header.addWidget(self.btn_review_subs)
+        right_layout.addLayout(table_header)
+
+        table_actions = QHBoxLayout()
+        table_actions.setSpacing(6)
 
         self.btn_undo = QPushButton("↩ Hoàn tác")
         self.btn_undo.setEnabled(False)
-        self.btn_undo.setToolTip("Khôi phục danh sách phụ đề trước lần lọc/xóa gần nhất")
+        self.btn_undo.setToolTip("Khôi phục danh sách phụ đề trước lần lọc/sửa/xóa gần nhất")
         self.btn_undo.clicked.connect(self.on_undo_table)
 
         self.btn_add_row = QPushButton("+ Thêm")
@@ -335,20 +355,24 @@ class MainWindow(QMainWindow):
         self.btn_clear_all = QPushButton("🧹 Xóa hết")
         self.btn_clear_all.clicked.connect(self._on_clear_all)
 
-        table_header.addWidget(self.lbl_sub_count)
-        table_header.addStretch(1)
-        table_header.addWidget(self.txt_filter)
-        table_header.addWidget(self.btn_clean_subs)
-        table_header.addWidget(self.btn_undo)
-        table_header.addWidget(self.btn_add_row)
-        table_header.addWidget(self.btn_del_row)
-        table_header.addWidget(self.btn_clear_all)
-        right_layout.addLayout(table_header)
+        table_actions.addWidget(self.btn_undo)
+        table_actions.addStretch(1)
+        table_actions.addWidget(self.btn_add_row)
+        table_actions.addWidget(self.btn_del_row)
+        table_actions.addWidget(self.btn_clear_all)
+        right_layout.addLayout(table_actions)
 
         self.sub_table = SubtitleTableWidget()
         self.sub_table.seekRequested.connect(self.seek_to_ms)
         self.sub_table.countChanged.connect(self._on_table_count_changed)
+        self.sub_table.rowSelected.connect(self._on_table_row_selected)
         right_layout.addWidget(self.sub_table, 1)
+
+        self.crop_inspector = CropInspectorWidget()
+        self.crop_inspector.textChangedForRow.connect(self._on_inspector_text_changed)
+        self.crop_inspector.navigateRequested.connect(self._on_inspector_navigate)
+        self.crop_inspector.deleteRowRequested.connect(self._on_inspector_delete_row)
+        right_layout.addWidget(self.crop_inspector)
 
         splitter.addWidget(left_card)
         splitter.addWidget(right_card)
@@ -452,6 +476,7 @@ class MainWindow(QMainWindow):
         self._preview_cap.set(cv2.CAP_PROP_POS_MSEC, clamped)
         ok, frame = self._preview_cap.read()
         if ok and frame is not None:
+            self._last_preview_frame = frame
             self.video_canvas.set_frame_bgr(frame)
         self._update_time_label()
 
@@ -612,8 +637,12 @@ class MainWindow(QMainWindow):
             self.progress_bar.setValue(1000)
             self.progress_bar.setFormat("100.0%")
             self.lbl_status.setText(
-                f"✅ Hoàn tất! Tách được {total_count} dòng phụ đề trong {elapsed:.1f} giây. Bấm 'Xuất file .SRT' để lưu."
+                f"✅ Hoàn tất! Tách được {total_count} dòng phụ đề trong {elapsed:.1f} giây. "
+                f"Chọn từng dòng để đối chiếu ảnh bên dưới hoặc bấm '✨ Lọc rác & AI'."
             )
+        if self.sub_table.rowCount() > 0:
+            self.sub_table.selectRow(0)
+            self._on_table_row_selected(0)
 
     def _on_worker_failed(self, err_msg: str) -> None:
         self._cleanup_worker()
@@ -636,6 +665,60 @@ class MainWindow(QMainWindow):
         self.lbl_sub_count.setText(f"Danh sách phụ đề ({count} dòng)")
         self.btn_export_srt.setEnabled(count > 0)
         self.btn_clean_subs.setEnabled(count > 0)
+        self.btn_review_subs.setEnabled(count > 0)
+        if count == 0:
+            self.crop_inspector.clear_selection()
+
+    def _on_table_row_selected(self, row: int) -> None:
+        entry = self.sub_table.get_entry_at(row)
+        if entry is None:
+            self.crop_inspector.clear_selection()
+            return
+        # If row has no cached RAM crop (e.g. imported .SRT), grab it live from current open video
+        if entry.crop_jpeg is None and self._preview_cap is not None and self._video_meta is not None:
+            mid_ms = (entry.start_ms + max(entry.start_ms, entry.end_ms)) // 2
+            self.seek_to_ms(mid_ms)
+            if self._last_preview_frame is not None:
+                h, w = self._last_preview_frame.shape[:2]
+                x1, y1, x2, y2 = self.video_canvas.roi.to_pixel_rect(w, h)
+                jpg = encode_crop_jpeg(self._last_preview_frame[y1:y2, x1:x2])
+                if jpg is not None:
+                    entry.crop_jpeg = jpg
+                    self.sub_table.set_row_crop_jpeg(row, jpg)
+        self.crop_inspector.show_entry(row, self.sub_table.rowCount(), entry)
+
+    def _on_inspector_text_changed(self, row: int, new_text: str) -> None:
+        self.sub_table.update_row_text(row, new_text)
+
+    def _on_inspector_navigate(self, step: int) -> None:
+        cur = self.sub_table.currentRow()
+        if cur < 0:
+            cur = 0
+        nxt = self.sub_table.select_next_visible_row(cur, step)
+        if nxt >= 0:
+            self._on_table_row_selected(nxt)
+
+    def _on_inspector_delete_row(self, row: int) -> None:
+        if 0 <= row < self.sub_table.rowCount():
+            self._push_undo_snapshot()
+            self.sub_table.selectRow(row)
+            self.sub_table.delete_selected_rows()
+
+    def on_open_review_dialog(self) -> None:
+        entries = self.sub_table.get_entries()
+        if not entries:
+            return
+        video_path = self._video_meta.path if self._video_meta is not None else None
+        roi = self.video_canvas.roi if self._video_meta is not None else None
+        dlg = SubtitleReviewDialog(entries, video_path=video_path, roi=roi, parent=self)
+        if dlg.exec() == SubtitleReviewDialog.DialogCode.Accepted:
+            self._push_undo_snapshot()
+            updated = dlg.reviewed_entries
+            self.sub_table.replace_entries(updated)
+            self.lbl_status.setText(
+                f"🔍 Đã lưu kết quả đối chiếu ảnh: còn {len(updated)} dòng. "
+                f"Có thể bấm '↩ Hoàn tác' nếu muốn quay lại."
+            )
 
     def _push_undo_snapshot(self) -> None:
         snap = self.sub_table.get_entries()

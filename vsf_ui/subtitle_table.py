@@ -19,6 +19,7 @@ class SubtitleTableWidget(QTableWidget):
 
     seekRequested = Signal(int)  # Emits target_ms
     countChanged = Signal(int)
+    rowSelected = Signal(int)  # Emits currently selected row index (-1 if none)
 
     COL_INDEX = 0
     COL_START = 1
@@ -45,10 +46,12 @@ class SubtitleTableWidget(QTableWidget):
 
         self._updating_programmatically = False
         self.cellClicked.connect(self._on_cell_clicked)
+        self.currentCellChanged.connect(self._on_current_cell_changed)
 
     def clear_entries(self) -> None:
         self.setRowCount(0)
         self.countChanged.emit(0)
+        self.rowSelected.emit(-1)
 
     def replace_entries(self, entries: list[SubtitleEntry]) -> None:
         """Replace all rows efficiently in one batch with a single countChanged signal."""
@@ -61,6 +64,11 @@ class SubtitleTableWidget(QTableWidget):
         finally:
             self._updating_programmatically = False
         self.countChanged.emit(self.rowCount())
+        if self.rowCount() > 0:
+            self.selectRow(0)
+            self.rowSelected.emit(0)
+        else:
+            self.rowSelected.emit(-1)
 
     def add_entry(self, entry: SubtitleEntry, auto_scroll: bool = True) -> None:
         self._updating_programmatically = True
@@ -117,6 +125,7 @@ class SubtitleTableWidget(QTableWidget):
             self.removeRow(row)
         self._reindex_rows()
         self.countChanged.emit(self.rowCount())
+        self.rowSelected.emit(self.currentRow())
 
     def insert_blank_row(self, at_ms: int = 0) -> None:
         entry = SubtitleEntry(
@@ -163,6 +172,74 @@ class SubtitleTableWidget(QTableWidget):
         end_ms = self._parse_cell_ms(row, self.COL_END, start_ms)
         mid_ms = (start_ms + max(start_ms, end_ms)) // 2
         self.seekRequested.emit(mid_ms)
+
+    def _on_current_cell_changed(self, current_row: int, _curr_col: int, _prev_row: int, _prev_col: int) -> None:
+        if self._updating_programmatically:
+            return
+        self.rowSelected.emit(current_row)
+        if current_row >= 0:
+            start_ms = self._parse_cell_ms(current_row, self.COL_START, 0)
+            end_ms = self._parse_cell_ms(current_row, self.COL_END, start_ms)
+            mid_ms = (start_ms + max(start_ms, end_ms)) // 2
+            self.seekRequested.emit(mid_ms)
+
+    def get_entry_at(self, row: int) -> SubtitleEntry | None:
+        """Return the SubtitleEntry at `row` (including cached confidence and crop_jpeg)."""
+        if row < 0 or row >= self.rowCount():
+            return None
+        text_item = self.item(row, self.COL_TEXT)
+        txt = text_item.text().strip() if text_item else ""
+        start_ms = self._parse_cell_ms(row, self.COL_START, 0)
+        end_ms = self._parse_cell_ms(row, self.COL_END, start_ms + 1500)
+        if end_ms <= start_ms:
+            end_ms = start_ms + 500
+        idx_item = self.item(row, self.COL_INDEX)
+        conf_val = idx_item.data(Qt.ItemDataRole.UserRole) if idx_item else None
+        crop_val = idx_item.data(Qt.ItemDataRole.UserRole + 1) if idx_item else None
+        confidence = float(conf_val) if isinstance(conf_val, (int, float)) else 1.0
+        crop_jpeg = bytes(crop_val) if isinstance(crop_val, (bytes, bytearray)) else None
+        return SubtitleEntry(
+            index=row + 1,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            text=txt,
+            confidence=confidence,
+            crop_jpeg=crop_jpeg,
+        )
+
+    def update_row_text(self, row: int, new_text: str) -> None:
+        """Update text cell for `row` cleanly from external QC inspector."""
+        if row < 0 or row >= self.rowCount():
+            return
+        item = self.item(row, self.COL_TEXT)
+        if item is not None and item.text() != new_text:
+            self._updating_programmatically = True
+            try:
+                item.setText(new_text)
+            finally:
+                self._updating_programmatically = False
+
+    def set_row_crop_jpeg(self, row: int, crop_jpeg: bytes) -> None:
+        """Attach an extracted JPEG crop to `row` so future QC checks are instant."""
+        if row < 0 or row >= self.rowCount():
+            return
+        idx_item = self.item(row, self.COL_INDEX)
+        if idx_item is not None:
+            idx_item.setData(Qt.ItemDataRole.UserRole + 1, crop_jpeg)
+
+    def select_next_visible_row(self, start_row: int, step: int = 1) -> int:
+        """Move selection to the next/previous non-hidden row and return its index."""
+        total = self.rowCount()
+        if total == 0:
+            return -1
+        r = start_row + step
+        while 0 <= r < total:
+            if not self.isRowHidden(r):
+                self.setCurrentCell(r, self.COL_TEXT)
+                self.selectRow(r)
+                return r
+            r += step
+        return -1
 
     def get_entries(self) -> list[SubtitleEntry]:
         """Collect all rows (including user inline edits) as SubtitleEntry objects."""
