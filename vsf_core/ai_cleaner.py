@@ -20,13 +20,18 @@ from vsf_core.cleaner import CleanChange, CleanReport
 from vsf_core.models import SubtitleEntry
 
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
     "gemini-2.5-pro",
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
     "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
 )
 
 GEMINI_API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
+_NON_TEXT_MODEL_TOKENS = ("tts", "image", "audio", "embedding", "robotics", "computer-use", "aqa", "imagen", "veo")
+
+
+class FatalAIConfigError(RuntimeError):
+    """Non-retryable configuration error (e.g. retired/missing model 404 or invalid API key 400/401)."""
 
 _SYSTEM_PROMPT = """Bạn là chuyên gia biên tập và hiệu đính phụ đề phim (Hardsub OCR).
 Nhiệm vụ của bạn là sửa lỗi nhận diện chữ (OCR) cho danh sách câu phụ đề đầu vào ở dạng JSON:
@@ -47,7 +52,7 @@ class AICleanerConfig:
 
     provider: str = "gemini"  # "gemini" | "openai_compatible"
     api_keys: list[str] = field(default_factory=list)
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
     base_url: str = "http://localhost:11434/v1"
     batch_size: int = 35
     language_hint: str = "Tiếng Việt"
@@ -124,6 +129,41 @@ def _extract_json_array(raw_text: str) -> list[dict[str, Any]]:
     return [item for item in parsed if isinstance(item, dict)]
 
 
+def _extract_http_error_message(resp: requests.Response) -> str:
+    """Extract clean human-readable message from Gemini / OpenAI JSON error payloads."""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"]).strip()
+            if isinstance(err, str) and err.strip():
+                return err.strip()
+            if data.get("message"):
+                return str(data["message"]).strip()
+    except Exception:
+        pass
+    return (resp.text or "").strip()[:320]
+
+
+def _model_sort_key(model_name: str) -> tuple[int, int, int, int, str]:
+    """Sort Gemini text models newest-version-first, preferring pro > flash > flash-lite."""
+    low = model_name.lower()
+    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
+    major = int(m.group(1)) if m else 0
+    minor = int(m.group(2)) if (m and m.group(2)) else 0
+    is_exp = 1 if any(tag in low for tag in ("exp", "preview", "thinking")) else 0
+    if "pro" in low:
+        tier = 0
+    elif "flash" in low and "lite" not in low:
+        tier = 1
+    elif "flash-lite" in low or "lite" in low:
+        tier = 2
+    else:
+        tier = 3
+    return (-major, -minor, is_exp, tier, low)
+
+
 def list_available_models(config: AICleanerConfig) -> list[str]:
     """Fetch available model IDs from Gemini API or Ollama/OpenAI-compatible endpoint."""
     if config.provider == "gemini":
@@ -145,24 +185,13 @@ def list_available_models(config: AICleanerConfig) -> list[str]:
                     name = str(m.get("name", ""))
                     if name.startswith("models/"):
                         name = name[len("models/") :]
-                    if "gemini" in name.lower():
+                    low = name.lower()
+                    if "gemini" in low and not any(tok in low for tok in _NON_TEXT_MODEL_TOKENS):
                         models.append(name)
 
-                def _rank(mname: str) -> tuple[int, str]:
-                    low = mname.lower()
-                    if "2.5-pro" in low:
-                        return (0, low)
-                    if "2.5-flash" in low and "lite" not in low:
-                        return (1, low)
-                    if "pro" in low:
-                        return (2, low)
-                    if "flash" in low:
-                        return (3, low)
-                    return (4, low)
-
-                models.sort(key=_rank)
+                models.sort(key=_model_sort_key)
                 return models
-            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            last_err = f"HTTP {resp.status_code}: {_extract_http_error_message(resp)}"
         raise RuntimeError(f"Không thể tải danh sách model Gemini ({last_err})")
 
     # OpenAI-compatible / Ollama
@@ -201,7 +230,7 @@ def _call_gemini_batch(
         },
     }
 
-    model_id = config.model.strip() or "gemini-2.5-flash"
+    model_id = config.model.strip() or DEFAULT_GEMINI_MODELS[0]
     url = f"{GEMINI_API_ROOT}/models/{model_id}:generateContent"
 
     n_keys = len(config.api_keys)
@@ -223,10 +252,20 @@ def _call_gemini_batch(
             text_out = "".join(str(p.get("text", "")) for p in parts)
             return _extract_json_array(text_out)
 
-        last_error = f"HTTP {resp.status_code}: {resp.text[:240]}"
+        err_msg = _extract_http_error_message(resp)
+        last_error = f"HTTP {resp.status_code}: {err_msg}"
         if resp.status_code in (429, 403, 503):
             key_cursor[0] = (idx + 1) % n_keys
             continue
+        if resp.status_code == 404:
+            sug_match = re.search(r"models/([a-zA-Z0-9._-]+)", err_msg.replace(f"models/{model_id}", ""))
+            hint = f" (Google gợi ý: {sug_match.group(1)})" if sug_match else ""
+            raise FatalAIConfigError(
+                f"Model '{model_id}' không còn được Google hỗ trợ hoặc không tồn tại{hint}. "
+                f"Hãy bấm nút '🔄 Tải model' để chọn model mới nhất.\nChi tiết: {err_msg}"
+            )
+        if resp.status_code in (400, 401):
+            raise FatalAIConfigError(f"API Key hoặc cấu hình không hợp lệ ({last_error})")
         raise RuntimeError(f"Gemini API lỗi ({last_error})")
 
     raise RuntimeError(f"Tất cả {n_keys} API Key đều chạm giới hạn hoặc lỗi ({last_error})")
@@ -372,6 +411,17 @@ def proofread_subtitles_with_ai(
                     changes.append(
                         CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, new_text, "Giữ nguyên")
                     )
+        except FatalAIConfigError as exc:
+            # Stop immediately on model-not-found / invalid-key errors instead of repeating for every batch
+            warnings.append(str(exc))
+            for rem in entries[b_idx * batch_size :]:
+                out_entries.append(
+                    SubtitleEntry(len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence)
+                )
+                changes.append(
+                    CleanChange("keep", rem.start_ms, rem.end_ms, rem.text, rem.text, "Giữ nguyên (lỗi cấu hình AI)")
+                )
+            break
         except Exception as exc:
             warnings.append(f"Lô {b_idx + 1}/{total_batches} giữ nguyên bản gốc do lỗi: {exc}")
             for orig in batch:

@@ -236,7 +236,7 @@ class SubtitleCleanerDialog(QDialog):
 
         off_layout.addStretch(1)
 
-        self.btn_run_offline = QPushButton("⚡ Chạy Lọc Offline & Xem trước")
+        self.btn_run_offline = QPushButton("⚡ Chạy Lọc Offline && Xem trước")
         self.btn_run_offline.setObjectName("PrimaryBtn")
         self.btn_run_offline.clicked.connect(self.on_run_offline)
         off_layout.addWidget(self.btn_run_offline)
@@ -274,7 +274,7 @@ class SubtitleCleanerDialog(QDialog):
         self.combo_model.setEditable(True)
         for m in DEFAULT_GEMINI_MODELS:
             self.combo_model.addItem(m)
-        self.combo_model.setCurrentText("gemini-2.5-flash")
+        self.combo_model.setCurrentText(DEFAULT_GEMINI_MODELS[0])
         self.btn_fetch_models = QPushButton("🔄 Tải model")
         self.btn_fetch_models.setToolTip("Lấy danh sách model Pro/Flash trực tiếp từ API Key của bạn")
         self.btn_fetch_models.clicked.connect(self.on_fetch_models)
@@ -288,7 +288,7 @@ class SubtitleCleanerDialog(QDialog):
         self.lbl_keys_hint = QLabel("API Key (dán 1 hoặc nhiều key, mỗi dòng 1 key — tự xoay vòng):")
         self.lbl_keys_hint.setObjectName("MutedLabel")
         self.btn_toggle_keys = QPushButton("👁 Hiện / Sửa Key")
-        self.btn_toggle_keys.setFixedHeight(26)
+        self.btn_toggle_keys.setMinimumHeight(28)
         self.btn_toggle_keys.clicked.connect(self._on_toggle_keys_visibility)
         key_header.addWidget(self.lbl_keys_hint, 1)
         key_header.addWidget(self.btn_toggle_keys)
@@ -306,7 +306,7 @@ class SubtitleCleanerDialog(QDialog):
         self.txt_keys_edit.setVisible(False)
         ai_layout.addWidget(self.txt_keys_edit)
 
-        self.chk_pre_offline = QCheckBox("Chạy Lọc Offline trước khi gửi AI (tiết kiệm token & sạch hơn)")
+        self.chk_pre_offline = QCheckBox("Chạy Lọc Offline trước khi gửi AI (tiết kiệm token && sạch hơn)")
         self.chk_pre_offline.setChecked(True)
         ai_layout.addWidget(self.chk_pre_offline)
 
@@ -468,7 +468,7 @@ class SubtitleCleanerDialog(QDialog):
         self.lbl_base_url.setVisible(not is_gemini)
         self.txt_base_url.setVisible(not is_gemini)
         if is_gemini and self.combo_model.currentText().strip() in ("", "qwen2.5:7b"):
-            self.combo_model.setCurrentText("gemini-2.5-flash")
+            self.combo_model.setCurrentText(DEFAULT_GEMINI_MODELS[0])
         elif not is_gemini and self.combo_model.currentText().strip().startswith("gemini-"):
             self.combo_model.setCurrentText("qwen2.5:7b")
 
@@ -490,7 +490,7 @@ class SubtitleCleanerDialog(QDialog):
         return AICleanerConfig(
             provider=str(self.combo_provider.currentData()),
             api_keys=parse_api_keys(self._stored_keys_raw),
-            model=self.combo_model.currentText().strip() or "gemini-2.5-flash",
+            model=self.combo_model.currentText().strip() or DEFAULT_GEMINI_MODELS[0],
             base_url=self.txt_base_url.text().strip() or "http://localhost:11434/v1",
             language_hint=self._language_hint,
         )
@@ -521,18 +521,16 @@ class SubtitleCleanerDialog(QDialog):
         self.btn_fetch_models.setEnabled(True)
         self.btn_fetch_models.setText("🔄 Tải model")
         if models:
-            cur = self.combo_model.currentText()
             self.combo_model.clear()
             for m in models:
                 self.combo_model.addItem(m)
-            if cur in models:
-                self.combo_model.setCurrentText(cur)
-            else:
-                self.combo_model.setCurrentIndex(0)
+            self.combo_model.setCurrentIndex(0)
             QMessageBox.information(
                 self,
                 "Đã tải danh sách model",
-                f"Tìm thấy {len(models)} model khả dụng (đã đưa các bản Pro/Flash lên đầu).",
+                f"Tìm thấy {len(models)} model khả dụng.\n"
+                f"Đã chọn sẵn model mới nhất: {models[0]}\n"
+                f"(Bạn có thể mở danh sách xổ xuống để đổi sang model khác như Pro / Flash).",
             )
         else:
             QMessageBox.information(self, "Danh sách trống", "Không tìm thấy model nào từ endpoint này.")
@@ -586,7 +584,12 @@ class SubtitleCleanerDialog(QDialog):
     def _on_ai_completed(self, report: CleanReport) -> None:
         self._reset_ai_buttons()
         self.ai_progress.setValue(100)
-        self.ai_progress.setFormat("✅ Hoàn tất AI chuẩn hóa!")
+        if report.warnings and report.edited_count == 0 and report.removed_count == 0:
+            self.ai_progress.setFormat("⚠️ Lỗi khi gọi AI — xem cảnh báo bên dưới")
+        elif report.warnings:
+            self.ai_progress.setFormat("⚠️ Hoàn tất nhưng có một số lô lỗi")
+        else:
+            self.ai_progress.setFormat("✅ Hoàn tất AI chuẩn hóa!")
         self._apply_report_preview(report)
 
     def _on_ai_failed(self, err: str) -> None:
@@ -671,3 +674,4 @@ class SubtitleCleanerDialog(QDialog):
         if self._models_worker is not None and self._models_worker.isRunning():
             self._models_worker.wait(2000)
         event.accept()
+

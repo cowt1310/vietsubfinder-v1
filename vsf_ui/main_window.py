@@ -315,7 +315,7 @@ class MainWindow(QMainWindow):
         self.txt_filter.setMaximumWidth(160)
         self.txt_filter.textChanged.connect(self._on_filter_changed)
 
-        self.btn_clean_subs = QPushButton("✨ Lọc rác & AI")
+        self.btn_clean_subs = QPushButton("✨ Lọc rác && AI")
         self.btn_clean_subs.setObjectName("PrimaryBtn")
         self.btn_clean_subs.setEnabled(False)
         self.btn_clean_subs.setToolTip("Lọc dòng rác OCR, gộp câu trùng và chuẩn hóa chính tả bằng AI")

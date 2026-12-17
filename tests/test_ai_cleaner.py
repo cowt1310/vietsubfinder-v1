@@ -142,9 +142,11 @@ def test_list_available_models_gemini_filters_and_sorts() -> None:
     resp.json.return_value = {
         "models": [
             {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
         ]
     }
     cfg = AICleanerConfig(provider="gemini", api_keys=["AIzaTest"])
@@ -152,5 +154,32 @@ def test_list_available_models_gemini_filters_and_sorts() -> None:
         models = list_available_models(cfg)
 
     assert "embedding-001" not in models
-    assert models[0] == "gemini-2.5-pro"
+    assert "gemini-2.5-flash-preview-tts" not in models
+    assert models[0] == "gemini-3.5-flash-lite"
+    assert models[1] == "gemini-2.5-pro"
     assert "gemini-2.5-flash" in models
+
+
+def test_gemini_404_retired_model_stops_immediately_with_helpful_hint() -> None:
+    # 12 entries with batch_size=5 -> 3 batches; HTTP 404 on batch 1 should stop immediately (1 call, not 3)
+    entries = [SubtitleEntry(i, i * 1000, i * 1000 + 800, f"Câu số {i}", 0.9) for i in range(1, 13)]
+    resp_404 = MagicMock(status_code=404)
+    resp_404.json.return_value = {
+        "error": {
+            "code": 404,
+            "message": "This model models/gemini-2.5-flash is no longer available to new users. "
+            "Please update your code to use models/gemini-3.5-flash-lite for the latest features.",
+        }
+    }
+    resp_404.text = json.dumps(resp_404.json.return_value)
+
+    cfg = AICleanerConfig(provider="gemini", api_keys=["AQ.TestKey"], model="gemini-2.5-flash", batch_size=5)
+    with patch("vsf_core.ai_cleaner.requests.post", return_value=resp_404) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 1
+    assert len(report.entries) == 12
+    assert len(report.warnings) == 1
+    assert "gemini-3.5-flash-lite" in report.warnings[0]
+    assert "Tải model" in report.warnings[0]
+
