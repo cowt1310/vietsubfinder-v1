@@ -259,3 +259,27 @@ def test_subtitle_table_preserves_crop_jpeg_and_cleaner_dialog_vision_modes(monk
         assert dlg.lbl_vision_info.isHidden()
     finally:
         dlg.close()
+
+    # Regression test: clicking 'Lọc rác & AI' in MainWindow with an open video must pass video_path & roi cleanly
+    from vsf_core.detector import VideoMetadata
+    from vsf_ui.main_window import MainWindow
+
+    captured: dict = {}
+    orig_exec = dlg_mod.SubtitleCleanerDialog.exec
+
+    def _fake_exec(self_dlg):
+        captured["video_path"] = self_dlg._video_path
+        captured["roi"] = self_dlg._roi
+        return dlg_mod.SubtitleCleanerDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(dlg_mod.SubtitleCleanerDialog, "exec", _fake_exec)
+    win = MainWindow()
+    try:
+        win._video_meta = VideoMetadata("demo.mp4", 1280, 720, 25.0, 250, 10000)
+        win.sub_table.replace_entries(entries)
+        win.on_open_cleaner_dialog()
+        assert captured["video_path"] == "demo.mp4"
+        assert isinstance(captured["roi"], ROIBox)
+    finally:
+        monkeypatch.setattr(dlg_mod.SubtitleCleanerDialog, "exec", orig_exec)
+        win.close()
