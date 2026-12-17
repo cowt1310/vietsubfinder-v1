@@ -20,10 +20,10 @@ from vsf_core.cleaner import CleanChange, CleanReport
 from vsf_core.models import SubtitleEntry
 
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-4-carbon",
     "gemini-3.5-flash-lite",
     "gemini-2.5-pro",
     "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
 )
 
 GEMINI_API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
@@ -52,7 +52,7 @@ class AICleanerConfig:
 
     provider: str = "gemini"  # "gemini" | "openai_compatible"
     api_keys: list[str] = field(default_factory=list)
-    model: str = "gemini-3.5-flash-lite"
+    model: str = "gemini-4-carbon"
     base_url: str = "http://localhost:11434/v1"
     batch_size: int = 35
     language_hint: str = "Tiếng Việt"
@@ -147,13 +147,14 @@ def _extract_http_error_message(resp: requests.Response) -> str:
 
 
 def _model_sort_key(model_name: str) -> tuple[int, int, int, int, str]:
-    """Sort Gemini text models newest-version-first, preferring pro > flash > flash-lite."""
+    """Sort Gemini text models newest-version-first, preferring active models over retired ones."""
     low = model_name.lower()
     m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
     major = int(m.group(1)) if m else 0
     minor = int(m.group(2)) if (m and m.group(2)) else 0
-    is_exp = 1 if any(tag in low for tag in ("exp", "preview", "thinking")) else 0
-    if "pro" in low:
+    # Demote legacy/retired model families (e.g. argon) and preview/exp variants
+    is_dep = 1 if any(tag in low for tag in ("argon", "exp", "preview", "thinking")) else 0
+    if "carbon" in low or "pro" in low:
         tier = 0
     elif "flash" in low and "lite" not in low:
         tier = 1
@@ -161,7 +162,7 @@ def _model_sort_key(model_name: str) -> tuple[int, int, int, int, str]:
         tier = 2
     else:
         tier = 3
-    return (-major, -minor, is_exp, tier, low)
+    return (is_dep, -major, -minor, tier, low)
 
 
 def list_available_models(config: AICleanerConfig) -> list[str]:
@@ -211,8 +212,17 @@ def _call_gemini_batch(
     batch_payload: list[dict[str, Any]],
     config: AICleanerConfig,
     key_cursor: list[int],
+    active_model: list[str] | None = None,
+    notices: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Send one batch to Gemini generateContent API, rotating across api_keys on HTTP 429."""
+    """
+    Send one batch to Gemini generateContent API.
+
+    - Automatically rotates across `api_keys` on HTTP 429 / 403 / 503.
+    - If Google returns HTTP 404 recommending a replacement model
+      (e.g. "Please update your code to use models/gemini-4-carbon"),
+      automatically retries with the recommended model (up to 2 hops).
+    """
     if not config.api_keys:
         raise ValueError("Chưa nhập Gemini API Key.")
 
@@ -230,45 +240,68 @@ def _call_gemini_batch(
         },
     }
 
-    model_id = config.model.strip() or DEFAULT_GEMINI_MODELS[0]
-    url = f"{GEMINI_API_ROOT}/models/{model_id}:generateContent"
+    model_ref = active_model if active_model is not None else [config.model.strip() or DEFAULT_GEMINI_MODELS[0]]
+    tried_models: set[str] = set()
 
-    n_keys = len(config.api_keys)
-    start_idx = key_cursor[0]
-    last_error = ""
+    for _hop in range(3):
+        model_id = model_ref[0] or DEFAULT_GEMINI_MODELS[0]
+        tried_models.add(model_id)
+        url = f"{GEMINI_API_ROOT}/models/{model_id}:generateContent"
 
-    for attempt in range(n_keys):
-        idx = (start_idx + attempt) % n_keys
-        api_key = config.api_keys[idx]
-        resp = requests.post(url, params={"key": api_key}, json=body, timeout=config.timeout_sec)
+        n_keys = len(config.api_keys)
+        start_idx = key_cursor[0]
+        last_error = ""
+        switched_model = False
 
-        if resp.status_code == 200:
-            key_cursor[0] = idx
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                raise RuntimeError("Gemini trả về rỗng (không có candidates).")
-            parts = candidates[0].get("content", {}).get("parts", [])
-            text_out = "".join(str(p.get("text", "")) for p in parts)
-            return _extract_json_array(text_out)
+        for attempt in range(n_keys):
+            idx = (start_idx + attempt) % n_keys
+            api_key = config.api_keys[idx]
+            resp = requests.post(url, params={"key": api_key}, json=body, timeout=config.timeout_sec)
 
-        err_msg = _extract_http_error_message(resp)
-        last_error = f"HTTP {resp.status_code}: {err_msg}"
-        if resp.status_code in (429, 403, 503):
-            key_cursor[0] = (idx + 1) % n_keys
+            if resp.status_code == 200:
+                key_cursor[0] = idx
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    raise RuntimeError("Gemini trả về rỗng (không có candidates).")
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text_out = "".join(str(p.get("text", "")) for p in parts)
+                return _extract_json_array(text_out)
+
+            err_msg = _extract_http_error_message(resp)
+            last_error = f"HTTP {resp.status_code}: {err_msg}"
+            if resp.status_code in (429, 403, 503):
+                key_cursor[0] = (idx + 1) % n_keys
+                continue
+            if resp.status_code == 404:
+                sug_match = re.search(
+                    r"use\s+models/([a-zA-Z0-9._-]+)",
+                    err_msg.replace(f"models/{model_id}", ""),
+                    flags=re.IGNORECASE,
+                )
+                if sug_match:
+                    replacement = sug_match.group(1).strip()
+                    if replacement and replacement not in tried_models:
+                        if notices is not None:
+                            notices.append(
+                                f"ℹ️ Google ngừng '{model_id}' cho tài khoản mới — đã tự động chuyển sang '{replacement}'."
+                            )
+                        model_ref[0] = replacement
+                        switched_model = True
+                        break
+                raise FatalAIConfigError(
+                    f"Model '{model_id}' không còn được Google hỗ trợ hoặc không tồn tại. "
+                    f"Hãy bấm nút '🔄 Tải model' để chọn model mới nhất.\nChi tiết: {err_msg}"
+                )
+            if resp.status_code in (400, 401):
+                raise FatalAIConfigError(f"API Key hoặc cấu hình không hợp lệ ({last_error})")
+            raise RuntimeError(f"Gemini API lỗi ({last_error})")
+
+        if switched_model:
             continue
-        if resp.status_code == 404:
-            sug_match = re.search(r"models/([a-zA-Z0-9._-]+)", err_msg.replace(f"models/{model_id}", ""))
-            hint = f" (Google gợi ý: {sug_match.group(1)})" if sug_match else ""
-            raise FatalAIConfigError(
-                f"Model '{model_id}' không còn được Google hỗ trợ hoặc không tồn tại{hint}. "
-                f"Hãy bấm nút '🔄 Tải model' để chọn model mới nhất.\nChi tiết: {err_msg}"
-            )
-        if resp.status_code in (400, 401):
-            raise FatalAIConfigError(f"API Key hoặc cấu hình không hợp lệ ({last_error})")
-        raise RuntimeError(f"Gemini API lỗi ({last_error})")
+        raise RuntimeError(f"Tất cả {n_keys} API Key đều chạm giới hạn hoặc lỗi ({last_error})")
 
-    raise RuntimeError(f"Tất cả {n_keys} API Key đều chạm giới hạn hoặc lỗi ({last_error})")
+    raise FatalAIConfigError(f"Không tìm thấy model Gemini khả dụng sau khi tự chuyển ({', '.join(sorted(tried_models))}).")
 
 
 def _call_openai_compat_batch(
@@ -348,6 +381,7 @@ def proofread_subtitles_with_ai(
     removed_count = 0
     edited_count = 0
     key_cursor = [0]
+    active_model = [config.model.strip() or (DEFAULT_GEMINI_MODELS[0] if config.provider == "gemini" else "qwen2.5:7b")]
 
     for b_idx in range(total_batches):
         if should_cancel and should_cancel():
@@ -362,13 +396,17 @@ def proofread_subtitles_with_ai(
 
         batch = entries[b_idx * batch_size : (b_idx + 1) * batch_size]
         if progress_cb:
-            progress_cb(b_idx + 1, total_batches, f"Đang xử lý lô {b_idx + 1}/{total_batches} ({len(batch)} dòng)...")
+            progress_cb(
+                b_idx + 1,
+                total_batches,
+                f"Đang xử lý lô {b_idx + 1}/{total_batches} ({len(batch)} dòng — {active_model[0]})...",
+            )
 
         payload = [{"id": i + 1, "text": item.text} for i, item in enumerate(batch)]
 
         try:
             if config.provider == "gemini":
-                ai_items = _call_gemini_batch(payload, config, key_cursor)
+                ai_items = _call_gemini_batch(payload, config, key_cursor, active_model, warnings)
             else:
                 ai_items = _call_openai_compat_batch(payload, config, key_cursor)
 
@@ -440,4 +478,5 @@ def proofread_subtitles_with_ai(
         edited_count=edited_count,
         kept_count=len(out_entries),
         warnings=warnings,
+        used_model=active_model[0],
     )

@@ -143,9 +143,9 @@ def test_list_available_models_gemini_filters_and_sorts() -> None:
         "models": [
             {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]},
             {"name": "models/gemini-2.5-flash-preview-tts", "supportedGenerationMethods": ["generateContent"]},
-            {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4-argon", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4-carbon", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
-            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
             {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
         ]
     }
@@ -155,31 +155,69 @@ def test_list_available_models_gemini_filters_and_sorts() -> None:
 
     assert "embedding-001" not in models
     assert "gemini-2.5-flash-preview-tts" not in models
-    assert models[0] == "gemini-3.5-flash-lite"
-    assert models[1] == "gemini-2.5-pro"
-    assert "gemini-2.5-flash" in models
+    assert models[0] == "gemini-4-carbon"
+    assert models[1] == "gemini-3.5-flash-lite"
+    assert models.index("gemini-4-carbon") < models.index("gemini-4-argon")
 
 
-def test_gemini_404_retired_model_stops_immediately_with_helpful_hint() -> None:
-    # 12 entries with batch_size=5 -> 3 batches; HTTP 404 on batch 1 should stop immediately (1 call, not 3)
-    entries = [SubtitleEntry(i, i * 1000, i * 1000 + 800, f"Câu số {i}", 0.9) for i in range(1, 13)]
+def test_gemini_404_auto_switches_to_google_recommended_model() -> None:
+    entries = [SubtitleEntry(1, 1000, 2200, "Tôi cho ôngmộtcở hội rattầy", 0.85)]
     resp_404 = MagicMock(status_code=404)
     resp_404.json.return_value = {
         "error": {
             "code": 404,
-            "message": "This model models/gemini-2.5-flash is no longer available to new users. "
-            "Please update your code to use models/gemini-3.5-flash-lite for the latest features.",
+            "message": "This model models/gemini-4-argon is no longer available to new users. "
+            "Please update your code to use models/gemini-4-carbon for the latest features and improvements.",
         }
     }
     resp_404.text = json.dumps(resp_404.json.return_value)
 
-    cfg = AICleanerConfig(provider="gemini", api_keys=["AQ.TestKey"], model="gemini-2.5-flash", batch_size=5)
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                [{"id": 1, "text": "Tôi cho ông một cơ hội ra tay", "drop": False}],
+                                ensure_ascii=False,
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    cfg = AICleanerConfig(provider="gemini", api_keys=["AQ.TestKey"], model="gemini-4-argon", batch_size=35)
+    with patch("vsf_core.ai_cleaner.requests.post", side_effect=[resp_404, resp_ok]) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 2
+    assert "gemini-4-argon:generateContent" in mock_post.call_args_list[0].args[0]
+    assert "gemini-4-carbon:generateContent" in mock_post.call_args_list[1].args[0]
+    assert report.used_model == "gemini-4-carbon"
+    assert report.entries[0].text == "Tôi cho ông một cơ hội ra tay"
+    assert report.edited_count == 1
+    assert any("gemini-4-carbon" in w for w in report.warnings)
+
+
+def test_gemini_404_unknown_model_stops_immediately_with_helpful_hint() -> None:
+    # 12 entries with batch_size=5 -> 3 batches; unknown 404 with no suggested model stops after 1 call
+    entries = [SubtitleEntry(i, i * 1000, i * 1000 + 800, f"Câu số {i}", 0.9) for i in range(1, 13)]
+    resp_404 = MagicMock(status_code=404)
+    resp_404.json.return_value = {
+        "error": {"code": 404, "message": "models/gemini-nonexistent is not found for API version v1beta."}
+    }
+    resp_404.text = json.dumps(resp_404.json.return_value)
+
+    cfg = AICleanerConfig(provider="gemini", api_keys=["AQ.TestKey"], model="gemini-nonexistent", batch_size=5)
     with patch("vsf_core.ai_cleaner.requests.post", return_value=resp_404) as mock_post:
         report = proofread_subtitles_with_ai(entries, cfg)
 
     assert mock_post.call_count == 1
     assert len(report.entries) == 12
     assert len(report.warnings) == 1
-    assert "gemini-3.5-flash-lite" in report.warnings[0]
     assert "Tải model" in report.warnings[0]
 

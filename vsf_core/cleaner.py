@@ -54,6 +54,7 @@ class CleanReport:
     edited_count: int = 0
     kept_count: int = 0
     warnings: list[str] = field(default_factory=list)
+    used_model: str = ""
 
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")

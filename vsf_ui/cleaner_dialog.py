@@ -137,6 +137,7 @@ class AICleanerWorker(QThread):
                 edited_count=ai_report.edited_count,
                 kept_count=len(ai_report.entries),
                 warnings=ai_report.warnings,
+                used_model=ai_report.used_model,
             )
             self.completed.emit(merged_report)
         except Exception as exc:
@@ -584,12 +585,21 @@ class SubtitleCleanerDialog(QDialog):
     def _on_ai_completed(self, report: CleanReport) -> None:
         self._reset_ai_buttons()
         self.ai_progress.setValue(100)
-        if report.warnings and report.edited_count == 0 and report.removed_count == 0:
+        # If AI auto-switched from a retired model to Google's recommended model, persist it for next time!
+        if report.used_model and report.used_model != self.combo_model.currentText().strip():
+            if self.combo_model.findText(report.used_model) < 0:
+                self.combo_model.insertItem(0, report.used_model)
+            self.combo_model.setCurrentText(report.used_model)
+            self._persist_current_settings()
+
+        real_errors = [w for w in report.warnings if not w.startswith("ℹ️")]
+        if real_errors and report.edited_count == 0 and report.removed_count == 0:
             self.ai_progress.setFormat("⚠️ Lỗi khi gọi AI — xem cảnh báo bên dưới")
-        elif report.warnings:
+        elif real_errors:
             self.ai_progress.setFormat("⚠️ Hoàn tất nhưng có một số lô lỗi")
         else:
-            self.ai_progress.setFormat("✅ Hoàn tất AI chuẩn hóa!")
+            model_tag = f" ({report.used_model})" if report.used_model else ""
+            self.ai_progress.setFormat(f"✅ Hoàn tất AI chuẩn hóa{model_tag}!")
         self._apply_report_preview(report)
 
     def _on_ai_failed(self, err: str) -> None:
