@@ -103,18 +103,60 @@ def mask_iou(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
     return float(inter) / float(union) if union > 0 else 0.0
 
 
+def _strip_border_components(raw_fg: np.ndarray) -> np.ndarray:
+    """
+    Remove connected components anchored to the ROI boundary (white shirts, sleeves,
+    pillars, bright sky) while sparing isolated dark-outlined subtitle characters.
+    """
+    h, w = raw_fg.shape[:2]
+    num_l, cc, stats, _ = cv2.connectedComponentsWithStats(raw_fg, connectivity=8)
+    cleaned = np.zeros_like(raw_fg)
+    for cid in range(1, num_l):
+        cx = int(stats[cid, cv2.CC_STAT_LEFT])
+        cy = int(stats[cid, cv2.CC_STAT_TOP])
+        cw = int(stats[cid, cv2.CC_STAT_WIDTH])
+        ch = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < 4:
+            continue
+
+        touches_top = cy <= 2
+        touches_bot = (cy + ch) >= (h - 2)
+        touches_left = cx <= 2
+        touches_right = (cx + cw) >= (w - 2)
+
+        if (touches_top and touches_bot) or touches_left or touches_right:
+            continue
+        if ch > int(0.85 * h) or cw > int(3.5 * h):
+            continue
+        if touches_top or touches_bot:
+            comp_slice = cc[cy : cy + ch, cx : cx + cw] == cid
+            top_contact = int(np.count_nonzero(comp_slice[: min(2, ch), :])) if touches_top else 0
+            bot_contact = int(np.count_nonzero(comp_slice[max(0, ch - 2) :, :])) if touches_bot else 0
+            if max(top_contact, bot_contact) >= 6 or ch > int(0.70 * h) or area > int(0.35 * h * h):
+                continue
+
+        cleaned[cc == cid] = 255
+    return cleaned
+
+
 def apply_kmeans_text_filter(bgr_crop: np.ndarray, num_clusters: int = 3) -> np.ndarray:
     """
-    Filter cluttered background from a subtitle crop using CIE-Lab K-Means clustering,
-    inspired by VideoSubFinder's opencv_kmeans / GetFirstFilteredClusters.
+    Filter cluttered background from a subtitle crop using CIE-Lab K-Means clustering
+    plus connected-component border & outline cleanup (inspired by VideoSubFinder's
+    GetFirstFilteredClusters + ClearBorders).
 
-    Returns a 3-channel BGR image (dark text on clean light background) ready for OCR.
+    Scores each cluster AFTER stripping border-touching background objects so that
+    even when a white shirt/collar/sky shares the exact white color of the subtitle,
+    the white text cluster still wins cleanly and the background blobs are erased.
+    Returns a 3-channel BGR image (dark text on clean white background) ready for OCR.
     """
     h, w = bgr_crop.shape[:2]
     if h < 8 or w < 8:
         return bgr_crop
 
-    k = max(2, min(6, int(num_clusters)))
+    # Use >=4 clusters on rich scenes so bright white text separates cleanly from light skin/clothing
+    k = max(4, min(6, int(num_clusters) + 1))
     lab = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2Lab)
     samples = lab.reshape((-1, 3)).astype(np.float32)
 
@@ -129,40 +171,148 @@ def apply_kmeans_text_filter(bgr_crop: np.ndarray, num_clusters: int = 3) -> np.
     )
     label_img = labels.reshape((h, w))
 
-    # Identify which cluster represents character interior:
-    # Character pixels appear heavily near high-gradient strokes and rarely on the outer 2px border.
     gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
     sobel = cv2.convertScaleAbs(cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3))
     stroke_zone = cv2.dilate((sobel > 65).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    kernel2 = np.ones((2, 2), np.uint8)
 
-    border_mask = np.zeros((h, w), dtype=bool)
-    bw = max(1, min(3, min(h, w) // 10))
-    border_mask[:bw, :] = True
-    border_mask[-bw:, :] = True
-    border_mask[:, :bw] = True
-    border_mask[:, -bw:] = True
-
+    # Step 1: Score each cluster on its border-stripped interior islands so same-color
+    # white clothing/sky touching the ROI border cannot penalize the true text cluster,
+    # while thin 1px anti-aliased edge halos fail the 2x2 core survival test.
     best_cluster = 0
     best_score = -1e9
+    best_fg: np.ndarray | None = None
+
     for cid in range(k):
-        cmask = label_img == cid
-        count = int(np.count_nonzero(cmask))
-        if count == 0:
+        raw_mask = ((label_img == cid).astype(np.uint8)) * 255
+        stripped = _strip_border_components(raw_mask)
+        surv_count = int(np.count_nonzero(stripped))
+        if surv_count < 25:
             continue
-        stroke_ratio = float(np.count_nonzero(cmask & stroke_zone)) / float(count)
-        border_ratio = float(np.count_nonzero(cmask & border_mask)) / float(max(1, np.count_nonzero(border_mask)))
-        luminance = float(centers[cid][0]) / 255.0  # Lab L channel
-        # Prefer clusters concentrated in stroke zone, absent from outer border, with high brightness contrast
-        score = (stroke_ratio * 2.2) - (border_ratio * 2.5) + (luminance * 0.35)
+
+        stroke_hits = int(np.count_nonzero((stripped > 0) & stroke_zone))
+        stroke_ratio = float(stroke_hits) / float(surv_count)
+
+        # Genuine letter bodies survive 2x2 erosion; 1px anti-aliased edge halos collapse
+        eroded = cv2.erode(stripped, kernel2, iterations=1)
+        core_ratio = float(np.count_nonzero(eroded)) / float(surv_count)
+
+        luminance = float(centers[cid][0]) / 255.0  # Lab L channel [0..1]
+        # Coverage bonus (prefer real text stroke mass over tiny 30px dust cluster)
+        coverage = min(1.0, float(stroke_hits) / float(max(120, int(0.025 * h * w))))
+
+        score = (stroke_ratio * 2.0) + (core_ratio * 1.4) + (luminance * 1.3) + (coverage * 0.8)
         if score > best_score:
             best_score = score
             best_cluster = cid
+            best_fg = stripped
+
+    if best_fg is None:
+        best_fg = _strip_border_components(((label_img == best_cluster).astype(np.uint8)) * 255)
+
+    # Merge any anti-aliased text-fringe cluster (thin Vietnamese diacritics like ~, ´, `, .
+    # often fall into a slightly dimmer neutral cluster strictly inside stroke_zone)
+    best_L, best_a, best_b = float(centers[best_cluster][0]), float(centers[best_cluster][1]), float(centers[best_cluster][2])
+    is_bright_text = best_L > 165.0
+    fg = best_fg.copy()
+    if is_bright_text:
+        for cid in range(k):
+            if cid == best_cluster:
+                continue
+            cL, ca, cb = float(centers[cid][0]), float(centers[cid][1]), float(centers[cid][2])
+            chroma_dist = float(np.hypot(ca - best_a, cb - best_b))
+            if cL >= 145.0 and chroma_dist <= 20.0:
+                cand_stripped = _strip_border_components(((label_img == cid).astype(np.uint8)) * 255)
+                cand_cnt = int(np.count_nonzero(cand_stripped))
+                if cand_cnt > 0:
+                    cand_stroke_ratio = float(np.count_nonzero((cand_stripped > 0) & stroke_zone)) / float(cand_cnt)
+                    if cand_stroke_ratio >= 0.78:
+                        fg = cv2.bitwise_or(fg, cand_stripped)
+
+    # Step 2: Dark-outline ring verification & horizontal text-band filtering
+    # Eliminates isolated bright background reflections (e.g. specular dots on jewelry/beads)
+    num_l, cc, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    stroke_pixels = max(1, int(np.count_nonzero(stroke_zone)))
+    has_dark_outline = (
+        is_bright_text
+        and (float(np.count_nonzero((gray < 70) & stroke_zone)) / float(stroke_pixels)) > 0.15
+    )
+    dark_outline = cv2.dilate((gray < 70).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    kernel3 = np.ones((3, 3), np.uint8)
+
+    surviving: list[int] = []
+    letter_bodies: list[tuple[int, int, int, int]] = []  # (x, y, cw, ch)
+
+    for cid in range(1, num_l):
+        cx = int(stats[cid, cv2.CC_STAT_LEFT])
+        cy = int(stats[cid, cv2.CC_STAT_TOP])
+        cw = int(stats[cid, cv2.CC_STAT_WIDTH])
+        ch = int(stats[cid, cv2.CC_STAT_HEIGHT])
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area < 4:
+            continue
+
+        if has_dark_outline:
+            y1, y2 = max(0, cy - 2), min(h, cy + ch + 2)
+            x1, x2 = max(0, cx - 2), min(w, cx + cw + 2)
+            local_bin = (cc[y1:y2, x1:x2] == cid).astype(np.uint8)
+            ring = (cv2.dilate(local_bin, kernel3, iterations=1) - local_bin) > 0
+            rcnt = int(np.count_nonzero(ring))
+            if rcnt > 0:
+                dark_ratio = float(np.count_nonzero(ring & dark_outline[y1:y2, x1:x2])) / float(rcnt)
+                if dark_ratio < 0.45:
+                    continue
+
+        surviving.append(cid)
+
+    # Scale-invariant character height estimate (independent of how tall the user drew the ROI!)
+    cand_heights = [
+        int(stats[cid, cv2.CC_STAT_HEIGHT])
+        for cid in surviving
+        if int(stats[cid, cv2.CC_STAT_AREA]) >= 25
+    ]
+    if cand_heights:
+        est_char_h = max(10.0, float(np.percentile(cand_heights, 75)))
+        min_body_h = max(8, int(round(0.55 * est_char_h)))
+        for cid in surviving:
+            cx = int(stats[cid, cv2.CC_STAT_LEFT])
+            cy = int(stats[cid, cv2.CC_STAT_TOP])
+            cw = int(stats[cid, cv2.CC_STAT_WIDTH])
+            ch = int(stats[cid, cv2.CC_STAT_HEIGHT])
+            area = int(stats[cid, cv2.CC_STAT_AREA])
+            if ch >= min_body_h and area >= 20:
+                letter_bodies.append((cx, cy, cw, ch))
+
+    clean_fg = np.zeros_like(fg)
+    if letter_bodies:
+        med_top = float(np.median([b[1] for b in letter_bodies]))
+        med_bot = float(np.median([b[1] + b[3] for b in letter_bodies]))
+        med_h = max(12.0, med_bot - med_top)
+        band_top = med_top - 0.85 * med_h
+        band_bot = med_bot + 0.55 * med_h
+        letter_xs = [(b[0], b[0] + b[2]) for b in letter_bodies]
+
+        for cid in surviving:
+            cx = int(stats[cid, cv2.CC_STAT_LEFT])
+            cy = int(stats[cid, cv2.CC_STAT_TOP])
+            cw = int(stats[cid, cv2.CC_STAT_WIDTH])
+            ch = int(stats[cid, cv2.CC_STAT_HEIGHT])
+            area = int(stats[cid, cv2.CC_STAT_AREA])
+            yc = cy + 0.5 * ch
+            if not (band_top <= yc <= band_bot):
+                continue
+            if area < 90:
+                xc = cx + 0.5 * cw
+                if not any((lx1 - 0.75 * med_h) <= xc <= (lx2 + 0.75 * med_h) for lx1, lx2 in letter_xs):
+                    continue
+            clean_fg[cc == cid] = 255
+    else:
+        for cid in surviving:
+            clean_fg[cc == cid] = 255
 
     # Render clean dark text (20) on white background (255)
     out_gray = np.full((h, w), 255, dtype=np.uint8)
-    out_gray[label_img == best_cluster] = 20
-    # Light morphological smoothing to heal single-pixel quantization holes
-    out_gray = cv2.medianBlur(out_gray, 3)
+    out_gray[clean_fg > 0] = 20
     return cv2.cvtColor(out_gray, cv2.COLOR_GRAY2BGR)
 
 

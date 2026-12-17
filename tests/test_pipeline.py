@@ -238,6 +238,39 @@ def test_unicode_vietnamese_path_image_saving(tmp_path: Path) -> None:
     assert all(p.stat().st_size > 100 for p in saved_pngs)
 
 
+def test_kmeans_removes_white_clothing_blobs_and_reads_vietnamese() -> None:
+    """Regression test: K-Means must strip white background blobs touching ROI edges and preserve VI text."""
+    # Simulate dark scene with bright white collar/sleeve blobs touching top & bottom edges
+    bgr = np.full((100, 960, 3), (55, 48, 42), dtype=np.uint8)
+    # White shirt sleeve touching bottom edge + white collar spanning top-to-bottom behind text
+    cv2.rectangle(bgr, (40, 0), (85, 100), (248, 248, 248), -1)
+    cv2.rectangle(bgr, (460, 0), (540, 100), (250, 250, 250), -1)
+    cv2.rectangle(bgr, (840, 45), (920, 100), (245, 245, 245), -1)
+
+    pil_img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img)
+    font = _get_vi_font(36)
+    sentence = "Cũng phải cắm vào được mới được"
+    bbox = draw.textbbox((0, 0), sentence, font=font)
+    tx = (960 - (bbox[2] - bbox[0])) // 2
+    ty = 26
+    for ox, oy in ((-3, 0), (3, 0), (0, -3), (0, 3), (-2, -2), (2, 2), (-2, 2), (2, -2)):
+        draw.text((tx + ox, ty + oy), sentence, font=font, fill=(10, 10, 30))
+    draw.text((tx, ty), sentence, font=font, fill=(255, 255, 255))
+    frame_bgr = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+
+    cleaned = apply_kmeans_text_filter(frame_bgr, num_clusters=3)
+    # Border-touching white blobs must be erased (left pillar region x=40..85 must now be pure white!)
+    assert float(cleaned[:, 40:85].mean()) > 250.0
+    assert float(cleaned[:, 840:920].mean()) > 250.0
+
+    # And Vietnamese AsterNet OCR must read the clean black-on-white image accurately without inverting it!
+    engine = SubtitleOCREngine(language="vi", prefer_gpu=True)
+    txt, conf = engine.recognize_crop(cleaned, min_confidence=0.45)
+    assert txt == sentence
+    assert conf > 0.85
+
+
 def test_pyside6_main_window_offscreen(tmp_path: Path) -> None:
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication

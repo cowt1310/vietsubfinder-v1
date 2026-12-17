@@ -76,9 +76,10 @@ def prepare_hardsub_line_rgb(bgr_line: np.ndarray) -> np.ndarray:
 
     border_rows = np.concatenate([gray[:2, :].ravel(), gray[max(0, h - 2) :, :].ravel()])
     border_median = float(np.median(border_rows)) if border_rows.size else 128.0
-    p15 = float(np.percentile(gray, 15))
+    p2 = float(np.percentile(gray, 2))
 
-    if border_median > 195.0 and p15 < 115.0:
+    # Use p2 (not p15) because thin crisp black text on a wide white strip covers only ~5-12% of pixels
+    if border_median > 195.0 and (border_median - p2) > 80.0:
         rgb = cv2.cvtColor(bgr_line, cv2.COLOR_BGR2RGB)
         return cv2.copyMakeBorder(rgb, 0, 0, 8, 8, cv2.BORDER_CONSTANT, value=(255, 255, 255))
 
