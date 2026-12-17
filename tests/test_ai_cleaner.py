@@ -1,0 +1,156 @@
+"""TDD tests for AI subtitle proofreader, multi-key rotation, and out-of-repo settings."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from vsf_core.ai_cleaner import (
+    AICleanerConfig,
+    get_user_settings_path,
+    list_available_models,
+    load_cleaner_settings,
+    parse_api_keys,
+    proofread_subtitles_with_ai,
+    save_cleaner_settings,
+)
+from vsf_core.models import SubtitleEntry
+
+
+def test_parse_api_keys_deduplicates_multiline_and_commas() -> None:
+    raw = "\n  AIzaKey1  \nAIzaKey2, AIzaKey1\n\n  AIzaKey3  \n"
+    assert parse_api_keys(raw) == ["AIzaKey1", "AIzaKey2", "AIzaKey3"]
+
+
+def test_settings_stored_outside_repo_and_roundtrip(tmp_path: Path) -> None:
+    default_path = get_user_settings_path()
+    # Must NEVER reside inside the git workspace d:\VideoSubFinder
+    assert "videosubfinder\\settings" not in str(default_path).lower()
+
+    cfg_file = tmp_path / "settings.json"
+    payload = {
+        "provider": "gemini",
+        "model": "gemini-2.5-pro",
+        "api_keys_text": "AIzaDemo1\nAIzaDemo2",
+        "watermark_keywords": ["hhpanda.me", "subteam"],
+    }
+    save_cleaner_settings(payload, cfg_file)
+    loaded = load_cleaner_settings(cfg_file)
+    assert loaded["model"] == "gemini-2.5-pro"
+    assert loaded["api_keys_text"] == "AIzaDemo1\nAIzaDemo2"
+
+
+def test_gemini_proofread_preserves_timestamps_and_rotates_on_429() -> None:
+    entries = [
+        SubtitleEntry(1, 1000, 2500, "Khống hổ là đồ đệ của Khoái Thủ Chầm Vương", 0.90),
+        SubtitleEntry(2, 3000, 3400, "VêO GỐN COG SHU đẾ", 0.60),
+        SubtitleEntry(3, 4000, 5800, "Tôi cho ôngmộtcở hội rattầy", 0.80),
+    ]
+
+    resp_429 = MagicMock(status_code=429, text="Quota exceeded")
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                [
+                                    {"id": 1, "text": "Không hổ là đồ đệ của Khoái Thủ Châm Vương", "drop": False},
+                                    {"id": 2, "text": "", "drop": True},
+                                    {"id": 3, "text": "Tôi cho ông một cơ hội ra tay", "drop": False},
+                                ],
+                                ensure_ascii=False,
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    cfg = AICleanerConfig(
+        provider="gemini",
+        api_keys=["AIzaKeyExhausted", "AIzaKeyHealthy"],
+        model="gemini-2.5-pro",
+        batch_size=35,
+    )
+
+    with patch("vsf_core.ai_cleaner.requests.post", side_effect=[resp_429, resp_ok]) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 2
+    assert "AIzaKeyExhausted" in mock_post.call_args_list[0].kwargs.get("params", {}).get("key", "")
+    assert "AIzaKeyHealthy" in mock_post.call_args_list[1].kwargs.get("params", {}).get("key", "")
+
+    assert len(report.entries) == 2
+    assert report.entries[0].text == "Không hổ là đồ đệ của Khoái Thủ Châm Vương"
+    assert report.entries[0].start_ms == 1000 and report.entries[0].end_ms == 2500
+    assert report.entries[1].text == "Tôi cho ông một cơ hội ra tay"
+    assert report.entries[1].start_ms == 4000 and report.entries[1].end_ms == 5800
+    assert report.removed_count == 1
+    assert report.edited_count == 2
+
+
+def test_openai_compatible_ollama_parses_fenced_json() -> None:
+    entries = [SubtitleEntry(1, 500, 1800, "Hôm quatổichủ quan qưá", 0.85)]
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {
+        "choices": [
+            {
+                "message": {
+                    "content": '```json\n[{"id": 1, "text": "Hôm qua tôi chủ quan quá", "drop": false}]\n```'
+                }
+            }
+        ]
+    }
+    cfg = AICleanerConfig(
+        provider="openai_compatible",
+        api_keys=[],
+        model="qwen2.5:7b",
+        base_url="http://localhost:11434/v1",
+    )
+    with patch("vsf_core.ai_cleaner.requests.post", return_value=resp_ok):
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert len(report.entries) == 1
+    assert report.entries[0].text == "Hôm qua tôi chủ quan quá"
+    assert report.entries[0].start_ms == 500 and report.entries[0].end_ms == 1800
+
+
+def test_ai_batch_failure_preserves_original_entries_with_warning() -> None:
+    entries = [
+        SubtitleEntry(1, 1000, 2000, "Câu gốc 1", 0.90),
+        SubtitleEntry(2, 2500, 3500, "Câu gốc 2", 0.90),
+    ]
+    bad_resp = MagicMock(status_code=200)
+    bad_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": "NOT VALID JSON AT ALL"}]}}]
+    }
+    cfg = AICleanerConfig(provider="gemini", api_keys=["AIzaTest"], model="gemini-2.5-flash")
+    with patch("vsf_core.ai_cleaner.requests.post", return_value=bad_resp):
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert [e.text for e in report.entries] == ["Câu gốc 1", "Câu gốc 2"]
+    assert len(report.warnings) == 1
+
+
+def test_list_available_models_gemini_filters_and_sorts() -> None:
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {
+        "models": [
+            {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]},
+            {"name": "models/gemini-2.0-flash", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+        ]
+    }
+    cfg = AICleanerConfig(provider="gemini", api_keys=["AIzaTest"])
+    with patch("vsf_core.ai_cleaner.requests.get", return_value=resp):
+        models = list_available_models(cfg)
+
+    assert "embedding-001" not in models
+    assert models[0] == "gemini-2.5-pro"
+    assert "gemini-2.5-flash" in models

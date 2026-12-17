@@ -80,3 +80,4 @@ Chạy tuần tự 4 bước có thể bật/tắt độc lập qua `CleanOption
 - Unit test `vsf_core/cleaner.py` trên chính các mẫu lỗi lấy từ file `.srt` thật (`_/-_`, `Tẫt cảtkọpIệ`, `VêO GỐN COG SHU đẾ`, `TrẦn Ghồ Đần yVữa Khhền Đứe`, cặp gộp `#7–8`, `#20–21`, `#37–38`, `#43–46`, `#60–61`, watermark `HHPANDA.ME`).
 - Unit test `vsf_core/ai_cleaner.py` bằng mock HTTP response cho cả **Gemini API** và **Ollama/OpenAI-compatible** (kiểm tra mapping đúng `id`, bảo toàn `start_ms/end_ms`, xử lý `"drop": true` và fallback an toàn khi JSON lỗi).
 - Smoke test `SubtitleCleanerDialog` chế độ headless PySide6 (`offscreen`).
+

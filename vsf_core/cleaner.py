@@ -1,0 +1,445 @@
+"""Offline smart subtitle cleaner: Vietnamese phonology gibberish filter, watermark removal, and fuzzy merging."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+import re
+import unicodedata
+
+from vsf_core.models import SubtitleEntry
+
+DEFAULT_WATERMARK_KEYWORDS: tuple[str, ...] = (
+    "hhpanda.me",
+    "vietsub bởi",
+    "vietsub duy nhất",
+    "subteam",
+)
+
+
+@dataclass(slots=True)
+class CleanOptions:
+    """User-configurable options for the offline subtitle cleaner."""
+
+    remove_watermarks: bool = True
+    watermark_keywords: list[str] = field(default_factory=lambda: list(DEFAULT_WATERMARK_KEYWORDS))
+    remove_gibberish: bool = True
+    min_cleanliness_score: float = 0.38
+    strip_noise_chars: bool = True
+    merge_duplicates: bool = True
+    max_merge_gap_ms: int = 1000
+    merge_similarity: float = 0.72
+
+
+@dataclass(slots=True)
+class CleanChange:
+    """One recorded cleaning decision for UI diff preview."""
+
+    action: str  # "keep" | "removed" | "merged" | "edited"
+    start_ms: int
+    end_ms: int
+    before_text: str
+    after_text: str
+    reason: str = ""
+
+
+@dataclass(slots=True)
+class CleanReport:
+    """Result bundle returned by both offline cleaner and AI proofreader."""
+
+    entries: list[SubtitleEntry]
+    changes: list[CleanChange]
+    removed_count: int = 0
+    merged_count: int = 0
+    edited_count: int = 0
+    kept_count: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
+_NOISE_SYMBOL_RE = re.compile(r"[`~@#$%^&*_=+|\\<>]")
+_WORD_STRIP_PUNCT = "\"'“”‘’.,?!:;()[]{}…—–-/"
+
+# Exact Vietnamese syllable phonology on accent-stripped lowercase ASCII
+_VI_NUCLEI = (
+    "ieu|oai|oay|oeo|uai|uao|uay|uoi|uya|uye|uou|yeu|"
+    "ai|ao|au|ay|eo|eu|ia|ie|iu|oa|oe|oi|oo|ua|ue|ui|uo|uy|ya|ye|"
+    "a|e|i|o|u|y"
+)
+_VI_SYLLABLE_RE = re.compile(
+    rf"^(?:ngh|ng|nh|ch|gh|gi|kh|ph|qu|th|tr|[bcdghklmnpqrstvx])?(?:{_VI_NUCLEI})(?:ch|ng|nh|[cmnpt])?$"
+)
+# Impossible Vietnamese vowel combinations with horn/breve/circumflex (e.g. "ưe" in "Đứe", "ưấ" in "gưất")
+_BAD_VI_VOWEL_RE = re.compile(r"[ưừứửữự][eèéẻẽẹêềếểễệaàáảãạ]|[ăằắẳẵặ][aeiouy]|[ơờớởỡợ][aeiouy]")
+
+
+def strip_vietnamese_accents(text: str) -> str:
+    """Convert Vietnamese text into plain ASCII letters (Đ/đ -> D/d, strip combining tone marks)."""
+    replaced = text.replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", replaced)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
+
+
+def _has_internal_mixed_case(word: str) -> bool:
+    """Detect OCR artifacts like 'TrẦn', 'yVữa', 'VêO', 'đẾ', 'tkọpIệ', 'VậM'."""
+    letters = [ch for ch in word if ch.isalpha()]
+    if len(letters) < 2:
+        return False
+    # All lowercase, all uppercase, or Title Case (first upper, rest lower) are normal
+    if all(ch.islower() for ch in letters):
+        return False
+    if all(ch.isupper() for ch in letters):
+        return False
+    if letters[0].isupper() and all(ch.islower() for ch in letters[1:]):
+        return False
+    return True
+
+
+def is_valid_vietnamese_syllable(raw_token: str) -> bool:
+    """Check whether a single token is a plausible Vietnamese syllable or clean number."""
+    tok = raw_token.strip(_WORD_STRIP_PUNCT)
+    if not tok:
+        return False
+    if tok.isdigit():
+        return True
+    if _NOISE_SYMBOL_RE.search(tok):
+        return False
+    if _has_internal_mixed_case(tok):
+        return False
+    # Digits mixed inside letters (e.g. "raichoong4sh") are OCR noise
+    if any(ch.isdigit() for ch in tok) and any(ch.isalpha() for ch in tok):
+        return False
+    # Reject punctuation stuck mid-word (e.g. "họp/ệ", "s.a")
+    if any(not ch.isalpha() for ch in tok):
+        return False
+
+    low = tok.lower()
+    if _BAD_VI_VOWEL_RE.search(low):
+        return False
+
+    ascii_low = strip_vietnamese_accents(low)
+    return bool(_VI_SYLLABLE_RE.match(ascii_low))
+
+
+def _is_glued_vietnamese_word(raw_token: str) -> bool:
+    """
+    Detect 2+ valid Vietnamese syllables glued together because OCR dropped spaces
+    (e.g. 'Thấysao?', 'Độngycólện', 'đổituyển', 'ôngmộtcở').
+    Strictly rejects mixed-case OCR glitches, digits, symbols, and impossible vowels.
+    """
+    tok = raw_token.strip(_WORD_STRIP_PUNCT)
+    if len(tok) < 4 or len(tok) > 26:
+        return False
+    if _NOISE_SYMBOL_RE.search(tok) or _has_internal_mixed_case(tok):
+        return False
+    if any(not ch.isalpha() for ch in tok):
+        return False
+    low = tok.lower()
+    if _BAD_VI_VOWEL_RE.search(low):
+        return False
+
+    ascii_low = strip_vietnamese_accents(low)
+    n = len(ascii_low)
+    # DP: can ascii_low be segmented into >= 2 valid Vietnamese syllables?
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for i in range(1, n + 1):
+        start = max(0, i - 7)  # longest Vietnamese syllable is 7 chars (e.g. "nghieng")
+        for j in range(start, i):
+            if dp[j] and _VI_SYLLABLE_RE.match(ascii_low[j:i]):
+                dp[i] = True
+                break
+    return dp[n]
+
+
+def vietnamese_cleanliness_score(text: str) -> float:
+    """
+    Score how clean and linguistically plausible a subtitle line is in [0.0 .. 1.0].
+
+    - Pure symbol/punctuation garbage (e.g. '_/-_') -> 0.0
+    - Heavy OCR gibberish with mixed case & invalid syllables -> < 0.38
+    - Clean natural Vietnamese / CJK / English dialogue -> >= 0.70
+    """
+    stripped = text.strip()
+    if not stripped:
+        return 0.0
+
+    # If the subtitle is primarily CJK (Chinese/Japanese/Korean), evaluate CJK/alnum cleanliness
+    cjk_count = len(_CJK_RE.findall(stripped))
+    non_space = [ch for ch in stripped if not ch.isspace()]
+    if not non_space:
+        return 0.0
+
+    if cjk_count >= max(2, int(0.35 * len(non_space))):
+        noise_cnt = len(_NOISE_SYMBOL_RE.findall(stripped))
+        valid_cnt = sum(1 for ch in non_space if ch.isalnum() or ch in "，。？！、,.?!:;()[]\"'—…-")
+        return max(0.0, min(1.0, (valid_cnt / len(non_space)) - (noise_cnt / len(non_space)) * 1.5))
+
+    alpha_count = sum(1 for ch in non_space if ch.isalpha())
+    if alpha_count == 0:
+        return 0.0
+
+    tokens = [t for t in re.split(r"\s+", stripped) if t.strip(_WORD_STRIP_PUNCT)]
+    if not tokens:
+        return 0.0
+
+    valid_tokens = 0.0
+    mixed_case_tokens = 0
+    noise_tokens = 0
+    all_caps_tokens = 0
+
+    for tok in tokens:
+        core = tok.strip(_WORD_STRIP_PUNCT)
+        if _NOISE_SYMBOL_RE.search(tok):
+            noise_tokens += 1
+        if _has_internal_mixed_case(core):
+            mixed_case_tokens += 1
+        if len(core) >= 2 and core.isalpha() and core.isupper():
+            all_caps_tokens += 1
+
+        if is_valid_vietnamese_syllable(tok):
+            valid_tokens += 1.0
+        elif _is_glued_vietnamese_word(tok):
+            # Real Vietnamese syllables missing a space (e.g. "Thấysao?") — preserve for AI spacing!
+            valid_tokens += 0.72
+        elif core.isascii() and core.isalpha() and not _has_internal_mixed_case(core) and len(core) <= 14:
+            # Clean ASCII English loanword (e.g. "Vietsub", "Video", "OK") gets partial credit
+            # unless the whole line is shouting gibberish ALL CAPS
+            valid_tokens += 0.35 if core.isupper() and len(core) >= 3 else 0.70
+
+    word_ratio = valid_tokens / float(len(tokens))
+    noise_char_ratio = len(_NOISE_SYMBOL_RE.findall(stripped)) / float(len(non_space))
+    mixed_ratio = mixed_case_tokens / float(len(tokens))
+
+    score = word_ratio
+    score -= mixed_ratio * 0.55
+    score -= (noise_tokens / float(len(tokens))) * 0.45
+    score -= noise_char_ratio * 1.2
+    # Heavy penalty if most tokens are ALL-CAPS nonsense (e.g. "VêO GỐN COG SHU đẾ")
+    if len(tokens) >= 3 and (all_caps_tokens / float(len(tokens))) >= 0.5 and word_ratio < 0.65:
+        score -= 0.25
+
+    return max(0.0, min(1.0, score))
+
+
+def clean_surface_noise(text: str) -> str:
+    """Remove stray leading/trailing OCR punctuation and stray dashes/colons wedged inside sentences."""
+    cleaned_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Strip stray leading slash/underscore/pipe/quote noise
+        line = re.sub(r'^[\s_/|\\*=`~]+', "", line)
+        # Strip stray unbalanced trailing quote/slash/underscore/colon
+        if line.count('"') % 2 == 1 and line.endswith('"'):
+            line = line[:-1].rstrip()
+        if line.count('"') % 2 == 1 and line.startswith('"'):
+            line = line[1:].lstrip()
+        line = re.sub(r'[\s_/|\\*=`~]+$', "", line)
+        # Replace stray dashes/slashes/colons wedged directly between letters (e.g. "Phía-Hàny-có", "khôngl/thể")
+        line = re.sub(r'(?<=[^\W\d_])[-/_]+(?=[^\W\d_])', " ", line)
+        # Remove stray colon right after a normal word in the middle of a dialogue line ("Thần: Châm" -> "Thần Châm")
+        line = re.sub(r'(?<=[^\W\d_]):(?=\s+[^\W\d_])', "", line)
+        # Collapse multiple spaces
+        line = re.sub(r"[ \t]{2,}", " ", line).strip()
+        if line:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def _strip_watermark_lines(text: str, keywords: list[str]) -> str:
+    """Remove only sub-lines matching any watermark keyword (preserves non-watermark sibling lines)."""
+    low_kws = [kw.strip().lower() for kw in keywords if kw.strip()]
+    if not low_kws:
+        return text
+    kept_lines: list[str] = []
+    for line in text.splitlines():
+        low_line = line.lower()
+        if any(kw in low_line for kw in low_kws):
+            continue
+        kept_lines.append(line)
+    return "\n".join(kept_lines).strip()
+
+
+def _normalize_accent_free(text: str) -> str:
+    """Accent-free, space-free lowercase string used to match noisy duplicate subtitle cues."""
+    no_acc = strip_vietnamese_accents(text).lower()
+    return re.sub(r"[\s\W_]+", "", no_acc, flags=re.UNICODE)
+
+
+def _are_fuzzy_duplicates(text_a: str, text_b: str, threshold: float) -> bool:
+    na = _normalize_accent_free(text_a)
+    nb = _normalize_accent_free(text_b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if min(len(na), len(nb)) <= 3:
+        return False
+    return SequenceMatcher(None, na, nb).ratio() >= threshold
+
+
+def _pick_cleaner_text(entry_a: SubtitleEntry, entry_b: SubtitleEntry) -> tuple[str, float]:
+    """Choose the higher-quality text between two merged duplicate entries."""
+    score_a = vietnamese_cleanliness_score(entry_a.text)
+    score_b = vietnamese_cleanliness_score(entry_b.text)
+    if abs(score_a - score_b) >= 0.04:
+        return (entry_a.text, entry_a.confidence) if score_a > score_b else (entry_b.text, entry_b.confidence)
+    if abs(entry_a.confidence - entry_b.confidence) >= 0.03:
+        return (entry_a.text, entry_a.confidence) if entry_a.confidence >= entry_b.confidence else (entry_b.text, entry_b.confidence)
+    # Prefer properly spaced text over glued text
+    words_a = len(entry_a.text.split())
+    words_b = len(entry_b.text.split())
+    if words_a != words_b:
+        return (entry_a.text, entry_a.confidence) if words_a > words_b else (entry_b.text, entry_b.confidence)
+    # Prefer the cue sustained longer on screen (less likely to be a brief fade-in/out glitch)
+    dur_a = entry_a.end_ms - entry_a.start_ms
+    dur_b = entry_b.end_ms - entry_b.start_ms
+    if dur_a != dur_b:
+        return (entry_a.text, entry_a.confidence) if dur_a > dur_b else (entry_b.text, entry_b.confidence)
+    return (entry_a.text, entry_a.confidence) if len(entry_a.text) >= len(entry_b.text) else (entry_b.text, entry_b.confidence)
+
+
+def clean_subtitles_offline(
+    entries: list[SubtitleEntry],
+    options: CleanOptions | None = None,
+) -> CleanReport:
+    """
+    Run deterministic offline subtitle cleaning and return cleaned entries + detailed diff report.
+    """
+    opts = options or CleanOptions()
+    changes: list[CleanChange] = []
+    removed_count = 0
+    merged_count = 0
+    edited_count = 0
+
+    # Stage 1–3: Per-entry watermark stripping, gibberish dropping, and surface noise cleanup
+    stage1_entries: list[tuple[SubtitleEntry, str]] = []  # (cleaned_entry, original_text)
+
+    for item in entries:
+        orig_text = item.text
+        text = orig_text
+
+        if opts.remove_watermarks and opts.watermark_keywords:
+            text = _strip_watermark_lines(text, opts.watermark_keywords)
+            if not text:
+                removed_count += 1
+                changes.append(
+                    CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", "Watermark")
+                )
+                continue
+
+        if opts.remove_gibberish:
+            score = vietnamese_cleanliness_score(text)
+            if score < opts.min_cleanliness_score:
+                removed_count += 1
+                changes.append(
+                    CleanChange(
+                        "removed",
+                        item.start_ms,
+                        item.end_ms,
+                        orig_text,
+                        "",
+                        f"Rác OCR (điểm sạch {score:.0%})",
+                    )
+                )
+                continue
+
+        if opts.strip_noise_chars:
+            text = clean_surface_noise(text)
+            if not text:
+                removed_count += 1
+                changes.append(
+                    CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", "Rỗng sau khi dọn ký tự")
+                )
+                continue
+
+        cleaned_entry = SubtitleEntry(
+            index=item.index,
+            start_ms=item.start_ms,
+            end_ms=item.end_ms,
+            text=text,
+            confidence=item.confidence,
+        )
+        stage1_entries.append((cleaned_entry, orig_text))
+
+    # Stage 4: Accent-insensitive duplicate merging across consecutive cues
+    final_entries: list[SubtitleEntry] = []
+    # Track merged original lines for clean UI diff reporting
+    group_originals: list[list[str]] = []
+
+    for cur_entry, cur_orig in stage1_entries:
+        if (
+            opts.merge_duplicates
+            and final_entries
+            and (cur_entry.start_ms - final_entries[-1].end_ms) <= opts.max_merge_gap_ms
+            and _are_fuzzy_duplicates(final_entries[-1].text, cur_entry.text, opts.merge_similarity)
+        ):
+            prev = final_entries[-1]
+            best_text, best_conf = _pick_cleaner_text(prev, cur_entry)
+            prev.end_ms = max(prev.end_ms, cur_entry.end_ms)
+            prev.text = best_text
+            prev.confidence = best_conf
+            group_originals[-1].append(cur_orig)
+            merged_count += 1
+        else:
+            final_entries.append(
+                SubtitleEntry(
+                    index=len(final_entries) + 1,
+                    start_ms=cur_entry.start_ms,
+                    end_ms=cur_entry.end_ms,
+                    text=cur_entry.text,
+                    confidence=cur_entry.confidence,
+                )
+            )
+            group_originals.append([cur_orig])
+
+    # Build final diff items for kept/edited/merged rows
+    for entry, orig_list in zip(final_entries, group_originals):
+        if len(orig_list) > 1:
+            changes.append(
+                CleanChange(
+                    action="merged",
+                    start_ms=entry.start_ms,
+                    end_ms=entry.end_ms,
+                    before_text="  |  ".join(orig_list),
+                    after_text=entry.text,
+                    reason=f"Gộp {len(orig_list)} dòng trùng",
+                )
+            )
+        elif orig_list[0] != entry.text:
+            edited_count += 1
+            changes.append(
+                CleanChange(
+                    action="edited",
+                    start_ms=entry.start_ms,
+                    end_ms=entry.end_ms,
+                    before_text=orig_list[0],
+                    after_text=entry.text,
+                    reason="Dọn nhiễu / Watermark",
+                )
+            )
+        else:
+            changes.append(
+                CleanChange(
+                    action="keep",
+                    start_ms=entry.start_ms,
+                    end_ms=entry.end_ms,
+                    before_text=entry.text,
+                    after_text=entry.text,
+                    reason="Giữ nguyên",
+                )
+            )
+
+    # Sort diff preview chronologically by timestamp
+    changes.sort(key=lambda c: (c.start_ms, c.end_ms))
+
+    return CleanReport(
+        entries=final_entries,
+        changes=changes,
+        removed_count=removed_count,
+        merged_count=merged_count,
+        edited_count=edited_count,
+        kept_count=len(final_entries),
+    )

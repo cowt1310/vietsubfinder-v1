@@ -11,6 +11,10 @@
 - **Tăng tốc GPU tương thích mọi máy Windows (`DirectML`):** Tự động tận dụng card rời **NVIDIA (RTX/GTX)**, **AMD Radeon** lẫn card tích hợp **Intel Iris/UHD** qua DirectX 12 mà **không cần cài Visual Studio hay CUDA Toolkit**. Tự chuyển về CPU an toàn nếu máy không hỗ trợ GPU.
 - **Lọc khung hình siêu tốc (>1.000 FPS trên RAM):** Kế thừa ý tưởng lọc mật độ cạnh chữ Sobel (`VEdges`) và độ ổn định khung hình theo thời gian của VideoSubFinder gốc, tự bỏ qua ~95% khung hình trống/lặp.
 - **Tùy chọn lọc nền K-Means (`cv2.kmeans`):** Hỗ trợ bóc nền video phức tạp trước khi đọc chữ khi cần thiết.
+- **✨ Lọc Rác & Chuẩn Hóa Phụ Đề 2 tầng (Offline + AI):**
+  - **Tầng 1 (Offline tức thì):** Tự động lọc dòng rác loạn ký tự bằng âm vị học tiếng Việt, cắt dòng watermark (`hhpanda.me`, `vietsub bởi`...), dọn ký tự nhiễu bề mặt và gộp câu trùng bị tách đoạn (chọn bản sạch hơn).
+  - **Tầng 2 (AI tùy chọn — Google Gemini Pro/Flash hoặc Ollama Local):** Sửa dấu câu, lỗi dính chữ và sai chính tả theo ngữ cảnh **giữ nguyên 100% mốc thời gian (`start_ms` / `end_ms`)**. Hỗ trợ dán **nhiều API Key** (tự động xoay vòng khi hết quota `429`), nút **`🔄 Tải model`** lấy trực tiếp model khả dụng, bảng **Xem trước Diff (Trước / Sau)** và nút **`↩ Hoàn tác`**.
+  - **Bảo mật API Key:** Toàn bộ API Key và cấu hình lọc được lưu riêng tại `%APPDATA%\VideoSubFinderModern\settings.json`, tuyệt đối không lưu vào thư mục code / Git.
 - **Giao diện trực quan:** Kéo thả video vào khung xem, nắm kéo 4 góc hộp màu xanh để chọn vùng dò phụ đề, xem phụ đề nhảy trực tiếp lên bảng theo thời gian thực, bấm vào dòng bất kỳ để tua video kiểm tra và nhấp đúp sửa chữ ngay trên bảng.
 
 ---
@@ -46,7 +50,7 @@ Sau khi chạy xong, toàn bộ bản chạy độc lập sẽ nằm trong thư 
 ## 🧪 Chạy kiểm thử tự động
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_pipeline.py -v
+.\.venv\Scripts\python.exe -m pytest tests -v
 ```
 
 ---

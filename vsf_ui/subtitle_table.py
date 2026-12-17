@@ -50,6 +50,18 @@ class SubtitleTableWidget(QTableWidget):
         self.setRowCount(0)
         self.countChanged.emit(0)
 
+    def replace_entries(self, entries: list[SubtitleEntry]) -> None:
+        """Replace all rows efficiently in one batch with a single countChanged signal."""
+        self._updating_programmatically = True
+        try:
+            self.setRowCount(0)
+            for row_idx, entry in enumerate(entries):
+                self.insertRow(row_idx)
+                self._populate_row(row_idx, entry)
+        finally:
+            self._updating_programmatically = False
+        self.countChanged.emit(self.rowCount())
+
     def add_entry(self, entry: SubtitleEntry, auto_scroll: bool = True) -> None:
         self._updating_programmatically = True
         try:

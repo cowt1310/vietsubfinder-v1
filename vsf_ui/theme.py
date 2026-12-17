@@ -116,7 +116,7 @@ QPushButton#DangerBtn:hover {
     background-color: #b91c1c;
 }
 
-QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit {
     background-color: #1d2230;
     color: #f1f5f9;
     border: 1px solid #32394e;
@@ -124,7 +124,7 @@ QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {
     padding: 5px 10px;
 }
 
-QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover {
+QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover, QPlainTextEdit:hover {
     border-color: #38bdf8;
 }
 

@@ -40,6 +40,7 @@ from vsf_core.models import (
 )
 from vsf_core.ocr_engine import SubtitleOCREngine, detect_compute_provider
 from vsf_core.pipeline import run_extraction_pipeline
+from vsf_ui.cleaner_dialog import SubtitleCleanerDialog
 from vsf_ui.subtitle_table import SubtitleTableWidget
 from vsf_ui.video_canvas import VideoCanvasWidget
 
@@ -115,6 +116,7 @@ class MainWindow(QMainWindow):
         self._trim_end_ms: int = 0
         self._worker: ExtractionWorker | None = None
         self._last_export_dir: str = ""
+        self._undo_stack: list[list[SubtitleEntry]] = []
 
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(40)
@@ -309,14 +311,25 @@ class MainWindow(QMainWindow):
         self.lbl_sub_count.setObjectName("SectionTitle")
 
         self.txt_filter = QLineEdit()
-        self.txt_filter.setPlaceholderText("🔍 Tìm nhanh nội dung...")
-        self.txt_filter.setMaximumWidth(210)
+        self.txt_filter.setPlaceholderText("🔍 Tìm nhanh...")
+        self.txt_filter.setMaximumWidth(160)
         self.txt_filter.textChanged.connect(self._on_filter_changed)
+
+        self.btn_clean_subs = QPushButton("✨ Lọc rác & AI")
+        self.btn_clean_subs.setObjectName("PrimaryBtn")
+        self.btn_clean_subs.setEnabled(False)
+        self.btn_clean_subs.setToolTip("Lọc dòng rác OCR, gộp câu trùng và chuẩn hóa chính tả bằng AI")
+        self.btn_clean_subs.clicked.connect(self.on_open_cleaner_dialog)
+
+        self.btn_undo = QPushButton("↩ Hoàn tác")
+        self.btn_undo.setEnabled(False)
+        self.btn_undo.setToolTip("Khôi phục danh sách phụ đề trước lần lọc/xóa gần nhất")
+        self.btn_undo.clicked.connect(self.on_undo_table)
 
         self.btn_add_row = QPushButton("+ Thêm")
         self.btn_add_row.clicked.connect(self._on_add_row)
 
-        self.btn_del_row = QPushButton("🗑 Xóa chọn")
+        self.btn_del_row = QPushButton("🗑 Xóa")
         self.btn_del_row.clicked.connect(self._on_delete_selected)
 
         self.btn_clear_all = QPushButton("🧹 Xóa hết")
@@ -325,6 +338,8 @@ class MainWindow(QMainWindow):
         table_header.addWidget(self.lbl_sub_count)
         table_header.addStretch(1)
         table_header.addWidget(self.txt_filter)
+        table_header.addWidget(self.btn_clean_subs)
+        table_header.addWidget(self.btn_undo)
         table_header.addWidget(self.btn_add_row)
         table_header.addWidget(self.btn_del_row)
         table_header.addWidget(self.btn_clear_all)
@@ -620,6 +635,40 @@ class MainWindow(QMainWindow):
     def _on_table_count_changed(self, count: int) -> None:
         self.lbl_sub_count.setText(f"Danh sách phụ đề ({count} dòng)")
         self.btn_export_srt.setEnabled(count > 0)
+        self.btn_clean_subs.setEnabled(count > 0)
+
+    def _push_undo_snapshot(self) -> None:
+        snap = self.sub_table.get_entries()
+        if not snap:
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > 15:
+            self._undo_stack.pop(0)
+        self.btn_undo.setEnabled(True)
+
+    def on_undo_table(self) -> None:
+        if not self._undo_stack:
+            return
+        prev_entries = self._undo_stack.pop()
+        self.sub_table.replace_entries(prev_entries)
+        self.btn_undo.setEnabled(len(self._undo_stack) > 0)
+        self.lbl_status.setText(f"↩ Đã hoàn tác — khôi phục lại {len(prev_entries)} dòng phụ đề.")
+
+    def on_open_cleaner_dialog(self) -> None:
+        entries = self.sub_table.get_entries()
+        if not entries:
+            return
+        lang_hint = self.combo_lang.currentText()
+        dlg = SubtitleCleanerDialog(entries, language_hint=lang_hint, parent=self)
+        if dlg.exec() == SubtitleCleanerDialog.DialogCode.Accepted and dlg.last_report is not None:
+            self._push_undo_snapshot()
+            rep = dlg.last_report
+            self.sub_table.replace_entries(rep.entries)
+            self.lbl_status.setText(
+                f"✨ Đã lọc sạch xong: còn {len(rep.entries)} dòng "
+                f"(xóa {rep.removed_count}, gộp {rep.merged_count}, sửa {rep.edited_count}). "
+                f"Có thể bấm '↩ Hoàn tác' nếu muốn quay lại."
+            )
 
     def _on_filter_changed(self, text: str) -> None:
         self.sub_table.filter_rows(text)
@@ -628,6 +677,8 @@ class MainWindow(QMainWindow):
         self.sub_table.insert_blank_row(self._current_ms)
 
     def _on_delete_selected(self) -> None:
+        if self.sub_table.selectedIndexes():
+            self._push_undo_snapshot()
         self.sub_table.delete_selected_rows()
 
     def _on_clear_all(self) -> None:
@@ -639,6 +690,7 @@ class MainWindow(QMainWindow):
             "Bạn chắc chắn muốn xóa tất cả các dòng phụ đề hiện có trên bảng?",
         )
         if ans == QMessageBox.StandardButton.Yes:
+            self._push_undo_snapshot()
             self.sub_table.clear_entries()
 
     def on_import_srt(self) -> None:
