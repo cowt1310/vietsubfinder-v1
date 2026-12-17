@@ -18,7 +18,7 @@ def _set_windows_app_id() -> None:
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                "videosubfinder.modern.2.0"
+                "videosubfinder.studio.3.0"
             )
         except Exception:
             pass
@@ -72,6 +72,7 @@ def run_cli(args: argparse.Namespace) -> int:
 
 def run_gui(initial_video: str | None = None) -> int:
     """Launch the modern PySide6 desktop application."""
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
     from vsf_ui.main_window import MainWindow
     from vsf_ui.theme import APP_STYLESHEET
@@ -82,6 +83,8 @@ def run_gui(initial_video: str | None = None) -> int:
     app.setStyleSheet(APP_STYLESHEET)
 
     icon_path = _resolve_asset("assets/videosubfinder.ico")
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
     win = MainWindow(icon_path=icon_path)
     win.show()
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import sys
 import tempfile
 
 from PySide6.QtCore import QByteArray, Qt
@@ -151,3 +152,25 @@ def ensure_qss_svg_asset(filename: str, icon_name: str, color: str, stroke_width
     except OSError:
         return ""
     return asset_path.as_posix()
+
+
+@lru_cache(maxsize=16)
+def render_app_logo_pixmap(size: int = 32) -> QPixmap:
+    """Render the unified VideoSubFinder Studio SVG logo into a crisp 2x-supersampled QPixmap."""
+    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
+    svg_path = base_dir / "assets" / "app_icon.svg"
+    if not svg_path.exists():
+        return render_svg_pixmap("brand_film", "#818CF8", size, stroke_width=2.0)
+
+    scale = 2
+    px = size * scale
+    pixmap = QPixmap(px, px)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    renderer = QSvgRenderer(QByteArray(svg_path.read_bytes()))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    renderer.render(painter)
+    painter.end()
+    pixmap.setDevicePixelRatio(scale)
+    return pixmap

@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <!-- Deep Midnight Indigo to Cinema Carbon squircle surface -->
+    <linearGradient id="bgGrad" x1="24" y1="16" x2="232" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1B4B"/>
+      <stop offset="52%" stop-color="#121426"/>
+      <stop offset="100%" stop-color="#090B14"/>
+    </linearGradient>
+
+    <!-- Soft ambient Electric Indigo + Sky radial glows -->
+    <radialGradient id="indigoGlow" cx="28%" cy="22%" r="62%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.50"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="skyGlow" cx="78%" cy="84%" r="55%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.36"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Native top glass sheen strictly bounded inside squircle (no clipPath needed for QtSvg) -->
+    <linearGradient id="topSheen" x1="128" y1="12" x2="128" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Glass rim border -->
+    <linearGradient id="rimGrad" x1="30" y1="12" x2="226" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.82"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.42"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.72"/>
+    </linearGradient>
+
+    <!-- ROI Corner Brackets gradient -->
+    <linearGradient id="bracketGrad" x1="40" y1="44" x2="216" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+
+    <!-- Subtitle primary luminous bar gradient -->
+    <linearGradient id="subBarGrad" x1="64" y1="176" x2="192" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+
+    <!-- Crisp pure white play prism -->
+    <linearGradient id="playGrad" x1="98" y1="68" x2="164" y2="136" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0E7FF"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Squircle Base (pure SVG Tiny 1.2 compatible — zero bleed outside bounds) -->
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#bgGrad)"/>
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#indigoGlow)"/>
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#skyGlow)"/>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#topSheen)"/>
+
+  <!-- Crisp Squircle Rim -->
+  <rect x="12" y="12" width="232" height="232" rx="54" stroke="url(#rimGrad)" stroke-width="4"/>
+
+  <!-- DaVinci-style ROI Viewfinder Corner Brackets -->
+  <g stroke="url(#bracketGrad)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Top-Left -->
+    <path d="M 48 86 V 60 Q 48 48 60 48 H 86"/>
+    <!-- Top-Right -->
+    <path d="M 170 48 H 196 Q 208 48 208 60 V 86" opacity="0.92"/>
+    <!-- Bottom-Left -->
+    <path d="M 48 170 V 196 Q 48 208 60 208 H 86"/>
+    <!-- Bottom-Right -->
+    <path d="M 170 208 H 196 Q 208 208 208 196 V 170"/>
+  </g>
+
+  <!-- Centered Video Play Prism Glyph -->
+  <path
+    d="M 102 74.5
+       C 102 68.8 108.2 65.3 113.1 68.2
+       L 160.8 96.4
+       C 165.6 99.2 165.6 106.2 160.8 109.0
+       L 113.1 137.2
+       C 108.2 140.1 102 136.6 102 130.9
+       Z"
+    fill="url(#playGrad)"
+  />
+
+  <!-- Dual Luminous Subtitle Caption Bars (representing hardsub extraction) -->
+  <rect x="70" y="160" width="116" height="14" rx="7" fill="url(#subBarGrad)"/>
+  <rect x="92" y="182" width="72" height="10" rx="5" fill="#E4E4E7" fill-opacity="0.88"/>
+
+  <!-- Crisp 4-point AI Vision Sparkle Star -->
+  <path
+    d="M 184 62
+       L 188.2 73.8
+       L 200 78
+       L 188.2 82.2
+       L 184 94
+       L 179.8 82.2
+       L 168 78
+       L 179.8 73.8
+       Z"
+    fill="#FDE68A"
+  />
+</svg>

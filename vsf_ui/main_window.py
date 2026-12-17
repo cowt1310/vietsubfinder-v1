@@ -44,7 +44,7 @@ from vsf_core.pipeline import run_extraction_pipeline
 from vsf_core.vision_cleaner import encode_crop_jpeg
 from vsf_ui.cleaner_dialog import SubtitleCleanerDialog
 from vsf_ui.crop_inspector import CropInspectorWidget
-from vsf_ui.icons import get_icon, render_svg_pixmap
+from vsf_ui.icons import get_icon, render_app_logo_pixmap, render_svg_pixmap
 from vsf_ui.review_dialog import SubtitleReviewDialog
 from vsf_ui.subtitle_table import SubtitleTableWidget
 from vsf_ui.video_canvas import VideoCanvasWidget
@@ -170,23 +170,20 @@ class MainWindow(QMainWindow):
         brand_wrap.setSpacing(9)
 
         lbl_emblem = QLabel()
-        lbl_emblem.setFixedSize(30, 30)
+        lbl_emblem.setFixedSize(34, 34)
         lbl_emblem.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_emblem.setPixmap(render_svg_pixmap("brand_film", "#FFFFFF", 16, stroke_width=2.0))
-        lbl_emblem.setStyleSheet(
-            "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6366F1, stop:1 #4338CA); "
-            "border: 1px solid #818CF8; border-radius: 8px;"
-        )
+        lbl_emblem.setPixmap(render_app_logo_pixmap(34))
 
         lbl_title = QLabel("VideoSubFinder")
         lbl_title.setObjectName("AppTitle")
 
         lbl_tag = QLabel("STUDIO")
         lbl_tag.setObjectName("BrandTag")
+        lbl_tag.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         brand_wrap.addWidget(lbl_emblem)
         brand_wrap.addWidget(lbl_title)
-        brand_wrap.addWidget(lbl_tag)
+        brand_wrap.addWidget(lbl_tag, 0, Qt.AlignmentFlag.AlignVCenter)
 
         # Hardware acceleration pill (vector icon + clean text)
         device_pill = QFrame()
