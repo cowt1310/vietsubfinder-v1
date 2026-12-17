@@ -55,11 +55,12 @@ class AICleanerConfig:
     api_keys: list[str] = field(default_factory=list)
     model: str = "gemini-3.5-flash-lite"
     base_url: str = "http://localhost:11434/v1"
-    batch_size: int = 35
+    batch_size: int = 60
     language_hint: str = "Tiếng Việt"
     timeout_sec: int = 90
-    max_transient_retries: int = 2
-    retry_delay_sec: float = 2.5
+    max_transient_retries: int = 4
+    retry_delay_sec: float = 2.0
+    inter_batch_delay_sec: float = 0.8
 
 
 def parse_api_keys(raw_text: str) -> list[str]:
@@ -337,11 +338,27 @@ def _call_gemini_batch(
                 wait_sec = float(config.retry_delay_sec) * (round_idx + 1)
                 if status_cb:
                     status_cb(
-                        f"Server Google đang bận — tự thử lại lần {round_idx + 2}/{max_rounds} sau {wait_sec:.0f}s..."
+                        f"Server Google đang bận (503) — tự thử lại lần {round_idx + 2}/{max_rounds} sau {wait_sec:.0f}s..."
                     )
                 if _cancellable_sleep(wait_sec, should_cancel):
                     raise RuntimeError("Đã hủy theo yêu cầu.")
                 continue
+            if saw_transient and "503" in last_error:
+                # Try one alternate Free-tier Flash-Lite model before giving up on a prolonged 503 spike
+                fallback_candidates = [
+                    m for m in ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite") if m not in tried_models
+                ]
+                if fallback_candidates:
+                    fb = fallback_candidates[0]
+                    if status_cb:
+                        status_cb(f"Model '{model_id}' vẫn quá tải 503 — tự chuyển dự phòng sang '{fb}'...")
+                    if notices is not None:
+                        notices.append(
+                            f"ℹ️ '{model_id}' quá tải tạm thời (503) — đã tự chuyển lô này sang '{fb}'."
+                        )
+                    model_ref[0] = fb
+                    switched_model = True
+                    break
             raise RuntimeError(f"Tất cả {n_keys} API Key đều chạm giới hạn hoặc lỗi ({last_error})")
 
         if switched_model:
@@ -441,6 +458,16 @@ def proofread_subtitles_with_ai(
             break
 
         batch = entries[b_idx * batch_size : (b_idx + 1) * batch_size]
+        if b_idx > 0 and config.provider == "gemini" and config.inter_batch_delay_sec > 0:
+            if _cancellable_sleep(float(config.inter_batch_delay_sec), should_cancel):
+                warnings.append("Đã dừng AI chuẩn hóa giữa chừng theo yêu cầu.")
+                for rem in entries[b_idx * batch_size :]:
+                    out_entries.append(
+                        SubtitleEntry(len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence)
+                    )
+                    changes.append(CleanChange("keep", rem.start_ms, rem.end_ms, rem.text, rem.text, "Chưa xử lý (đã dừng)"))
+                break
+
         if progress_cb:
             progress_cb(
                 b_idx + 1,

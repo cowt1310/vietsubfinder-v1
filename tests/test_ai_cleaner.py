@@ -284,3 +284,39 @@ def test_gemini_503_high_demand_retries_and_succeeds() -> None:
     assert report.entries[0].text == "Phía Hàn y có thay đổi tuyển thủ không?"
     assert report.edited_count == 1
 
+
+def test_gemini_prolonged_503_falls_back_to_alternate_flash_lite() -> None:
+    entries = [SubtitleEntry(1, 1000, 2200, "Khống hổ là đồ đệ", 0.9)]
+    resp_503 = MagicMock(status_code=503)
+    resp_503.json.return_value = {"error": {"code": 503, "message": "High demand"}}
+    resp_503.text = json.dumps(resp_503.json.return_value)
+
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [{"text": json.dumps([{"id": 1, "text": "Không hổ là đồ đệ", "drop": False}], ensure_ascii=False)}]
+                }
+            }
+        ]
+    }
+
+    cfg = AICleanerConfig(
+        provider="gemini",
+        api_keys=["AQ.SingleKey"],
+        model="gemini-3.5-flash-lite",
+        max_transient_retries=1,
+        retry_delay_sec=0.0,
+        inter_batch_delay_sec=0.0,
+    )
+    # 2 attempts on gemini-3.5-flash-lite return 503 -> falls back to gemini-2.5-flash-lite -> succeeds!
+    with patch("vsf_core.ai_cleaner.requests.post", side_effect=[resp_503, resp_503, resp_ok]) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 3
+    assert "gemini-2.5-flash-lite:generateContent" in mock_post.call_args_list[2].args[0]
+    assert report.entries[0].text == "Không hổ là đồ đệ"
+    assert report.edited_count == 1
+    assert any("gemini-2.5-flash-lite" in w for w in report.warnings)
+
