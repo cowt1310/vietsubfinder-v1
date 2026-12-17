@@ -93,10 +93,13 @@ def compute_stroke_mask(bgr_crop: np.ndarray) -> tuple[np.ndarray, float]:
     return dilated, density
 
 
-def _compute_fine_stroke_mask(bgr_crop: np.ndarray) -> tuple[np.ndarray, float]:
+def _compute_fine_stroke_mask(bgr_crop: np.ndarray) -> tuple[np.ndarray, float, np.ndarray]:
     """
-    Compute tight 3x2-dilated vertical stroke mask so temporal intersection
-    erases moving backgrounds while still separating back-to-back different sentences!
+    Compute tight 3x2-dilated vertical stroke mask + signed Sobel dx gradient.
+
+    Temporal intersection erases moving backgrounds, while signed Sobel polarity
+    (`dx > 0` left stroke edge vs `dx < 0` right stroke edge) distinguishes same-subtitle
+    flashing scenes (~95% agreement) from back-to-back different sentences (~50% random)!
     """
     gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape[:2]
@@ -111,7 +114,7 @@ def _compute_fine_stroke_mask(bgr_crop: np.ndarray) -> tuple[np.ndarray, float]:
     cleaned = cv2.morphologyEx(binary, cv2.MORPH_OPEN, _OPEN_KERNEL)
     density = float(np.count_nonzero(cleaned)) / float(cleaned.size)
     fine = cv2.dilate(cleaned, _FINE_DILATE_KERNEL, iterations=1)
-    return fine, density
+    return fine, density, sobel_x
 
 
 def mask_iou(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
@@ -385,6 +388,7 @@ def iter_subtitle_segments(
     active_start_ms: int | None = None
     active_last_ms: int = 0
     active_ref_mask: np.ndarray | None = None
+    active_ref_sobel: np.ndarray | None = None
     active_frames: list[np.ndarray] = []
 
     prev_raw_mask: np.ndarray | None = None
@@ -397,7 +401,7 @@ def iter_subtitle_segments(
     max_segment_ms = 2400
 
     def build_segment(final_end_ms: int) -> CandidateSegment | None:
-        nonlocal active_start_ms, active_ref_mask, active_frames
+        nonlocal active_start_ms, active_ref_mask, active_ref_sobel, active_frames
         seg: CandidateSegment | None = None
         if active_start_ms is not None and active_frames:
             duration = final_end_ms - active_start_ms
@@ -417,6 +421,7 @@ def iter_subtitle_segments(
                 )
         active_start_ms = None
         active_ref_mask = None
+        active_ref_sobel = None
         active_frames = []
         return seg
 
@@ -440,7 +445,7 @@ def iter_subtitle_segments(
                 break
 
             crop = frame[y1:y2, x1:x2]
-            stroke_mask, raw_density = _compute_fine_stroke_mask(crop)
+            stroke_mask, raw_density, sobel_x = _compute_fine_stroke_mask(crop)
             processed_samples += 1
 
             if prev_raw_mask is None:
@@ -464,12 +469,25 @@ def iter_subtitle_segments(
                         active_start_ms = prev_ms
                         active_last_ms = curr_ms
                         active_ref_mask = static_mask
+                        active_ref_sobel = sobel_x
                         active_frames = [prev_crop.copy(), crop.copy()] if prev_crop is not None else [crop.copy()]
                     else:
                         s_iou, _ = _mask_similarity(active_ref_mask, static_mask)  # type: ignore[arg-type]
                         too_long = (curr_ms - active_start_ms) >= max_segment_ms
-                        iou_floor = max(0.35, 0.62 - max(0.0, config.frame_change_threshold - 0.25) * 0.5)
-                        is_same = (not too_long) and (s_iou >= iou_floor)
+                        iou_floor = max(0.32, 0.44 - max(0.0, config.frame_change_threshold - 0.25) * 0.4)
+
+                        sign_ok = True
+                        if s_iou >= iou_floor and active_ref_sobel is not None:
+                            ov = (active_ref_mask > 0) & (static_mask > 0)
+                            # Check strong signed vertical edges inside overlapping static strokes
+                            r_sx = active_ref_sobel[ov].astype(np.int32)
+                            c_sx = sobel_x[ov].astype(np.int32)
+                            strong = (np.abs(r_sx) >= 60) | (np.abs(c_sx) >= 60)
+                            if int(np.count_nonzero(strong)) >= 16:
+                                agree = float(np.mean((r_sx[strong] * c_sx[strong]) > 0))
+                                sign_ok = agree >= 0.78
+
+                        is_same = (not too_long) and (s_iou >= iou_floor) and sign_ok
                         if not is_same:
                             seg = build_segment(curr_ms)
                             if seg is not None:
@@ -477,6 +495,7 @@ def iter_subtitle_segments(
                             active_start_ms = prev_ms if too_long else curr_ms
                             active_last_ms = curr_ms
                             active_ref_mask = static_mask
+                            active_ref_sobel = sobel_x
                             active_frames = [crop.copy()]
                         else:
                             active_last_ms = curr_ms
@@ -484,6 +503,7 @@ def iter_subtitle_segments(
                                 active_frames.append(crop.copy())
                             if len(active_frames) == 3:
                                 active_ref_mask = static_mask
+                                active_ref_sobel = sobel_x
 
                 prev_raw_mask = stroke_mask
                 prev_crop = crop.copy()
