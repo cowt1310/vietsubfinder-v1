@@ -155,9 +155,30 @@ def test_list_available_models_gemini_filters_and_sorts() -> None:
 
     assert "embedding-001" not in models
     assert "gemini-2.5-flash-preview-tts" not in models
-    assert models[0] == "gemini-4-carbon"
-    assert models[1] == "gemini-3.5-flash-lite"
+    assert models[0] == "gemini-3.5-flash-lite"
+    assert models.index("gemini-3.5-flash-lite") < models.index("gemini-4-carbon")
     assert models.index("gemini-4-carbon") < models.index("gemini-4-argon")
+
+
+def test_gemini_free_tier_limit_zero_gives_clear_vietnamese_guidance() -> None:
+    entries = [SubtitleEntry(i, i * 1000, i * 1000 + 800, f"Câu số {i}", 0.9) for i in range(1, 13)]
+    resp_429 = MagicMock(status_code=429)
+    resp_429.json.return_value = {
+        "error": {
+            "code": 429,
+            "message": "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-4-neon",
+        }
+    }
+    resp_429.text = json.dumps(resp_429.json.return_value)
+
+    cfg = AICleanerConfig(provider="gemini", api_keys=["AQ.FreeKey"], model="gemini-4-neon", batch_size=5)
+    with patch("vsf_core.ai_cleaner.requests.post", return_value=resp_429) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 1
+    assert len(report.warnings) == 1
+    assert "Free Tier = 0" in report.warnings[0]
+    assert "gemini-3.5-flash-lite" in report.warnings[0]
 
 
 def test_gemini_404_auto_switches_to_google_recommended_model() -> None:

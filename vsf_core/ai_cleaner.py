@@ -20,10 +20,10 @@ from vsf_core.cleaner import CleanChange, CleanReport
 from vsf_core.models import SubtitleEntry
 
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
-    "gemini-4-carbon",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-pro",
     "gemini-2.5-flash-lite",
+    "gemini-4-carbon",
+    "gemini-2.5-pro",
 )
 
 GEMINI_API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
@@ -52,7 +52,7 @@ class AICleanerConfig:
 
     provider: str = "gemini"  # "gemini" | "openai_compatible"
     api_keys: list[str] = field(default_factory=list)
-    model: str = "gemini-4-carbon"
+    model: str = "gemini-3.5-flash-lite"
     base_url: str = "http://localhost:11434/v1"
     batch_size: int = 35
     language_hint: str = "Tiếng Việt"
@@ -147,22 +147,23 @@ def _extract_http_error_message(resp: requests.Response) -> str:
 
 
 def _model_sort_key(model_name: str) -> tuple[int, int, int, int, str]:
-    """Sort Gemini text models newest-version-first, preferring active models over retired ones."""
+    """Sort Gemini text models preferring Free-tier friendly Flash/Flash-Lite newest-first."""
     low = model_name.lower()
     m = re.search(r"gemini-(\d+)(?:\.(\d+))?", low)
     major = int(m.group(1)) if m else 0
     minor = int(m.group(2)) if (m and m.group(2)) else 0
-    # Demote legacy/retired model families (e.g. argon) and preview/exp variants
+    # Demote retired/preview/experimental variants
     is_dep = 1 if any(tag in low for tag in ("argon", "exp", "preview", "thinking")) else 0
-    if "carbon" in low or "pro" in low:
+    # Prefer Free-tier-friendly Flash-Lite / Flash before Paid-only Pro / Carbon / Neon
+    if "flash-lite" in low or "lite" in low:
         tier = 0
-    elif "flash" in low and "lite" not in low:
+    elif "flash" in low:
         tier = 1
-    elif "flash-lite" in low or "lite" in low:
+    elif "carbon" in low or "pro" in low:
         tier = 2
     else:
         tier = 3
-    return (is_dep, -major, -minor, tier, low)
+    return (is_dep, tier, -major, -minor, low)
 
 
 def list_available_models(config: AICleanerConfig) -> list[str]:
@@ -299,6 +300,11 @@ def _call_gemini_batch(
 
         if switched_model:
             continue
+        if "free_tier" in last_error.lower() and "limit: 0" in last_error.lower():
+            raise FatalAIConfigError(
+                f"Model '{model_id}' có hạn mức Free Tier = 0 (Google chỉ mở model này cho tài khoản có gắn thẻ Billing). "
+                f"Hãy bấm mũi tên '⌄' đổi sang model hỗ trợ miễn phí như 'gemini-3.5-flash-lite' hoặc 'gemini-2.5-flash-lite'."
+            )
         raise RuntimeError(f"Tất cả {n_keys} API Key đều chạm giới hạn hoặc lỗi ({last_error})")
 
     raise FatalAIConfigError(f"Không tìm thấy model Gemini khả dụng sau khi tự chuyển ({', '.join(sorted(tried_models))}).")
