@@ -242,3 +242,45 @@ def test_gemini_404_unknown_model_stops_immediately_with_helpful_hint() -> None:
     assert len(report.warnings) == 1
     assert "Tải model" in report.warnings[0]
 
+
+def test_gemini_503_high_demand_retries_and_succeeds() -> None:
+    entries = [SubtitleEntry(1, 1000, 2200, "Phía Hàny cóthay đổi tuyển thủ không?", 0.9)]
+    resp_503 = MagicMock(status_code=503)
+    resp_503.json.return_value = {
+        "error": {"code": 503, "message": "This model is currently experiencing high demand."}
+    }
+    resp_503.text = json.dumps(resp_503.json.return_value)
+
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {
+                            "text": json.dumps(
+                                [{"id": 1, "text": "Phía Hàn y có thay đổi tuyển thủ không?", "drop": False}],
+                                ensure_ascii=False,
+                            )
+                        }
+                    ]
+                }
+            }
+        ]
+    }
+
+    cfg = AICleanerConfig(
+        provider="gemini",
+        api_keys=["AQ.SingleKey"],
+        model="gemini-3.5-flash-lite",
+        max_transient_retries=2,
+        retry_delay_sec=0.0,
+    )
+    with patch("vsf_core.ai_cleaner.requests.post", side_effect=[resp_503, resp_ok]) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 2
+    assert report.warnings == []
+    assert report.entries[0].text == "Phía Hàn y có thay đổi tuyển thủ không?"
+    assert report.edited_count == 1
+
