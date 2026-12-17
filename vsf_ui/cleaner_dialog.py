@@ -273,6 +273,11 @@ class SubtitleCleanerDialog(QDialog):
         ai_grid.addWidget(QLabel("Model AI:"), 2, 0)
         self.combo_model = QComboBox()
         self.combo_model.setEditable(True)
+        self.combo_model.setMinimumWidth(190)
+        self.combo_model.setMaxVisibleItems(14)
+        self.combo_model.setToolTip(
+            "Bấm mũi tên ▼ bên phải để chọn model thủ công từ danh sách, hoặc gõ trực tiếp tên model bất kỳ."
+        )
         for m in DEFAULT_GEMINI_MODELS:
             self.combo_model.addItem(m)
         self.combo_model.setCurrentText(DEFAULT_GEMINI_MODELS[0])

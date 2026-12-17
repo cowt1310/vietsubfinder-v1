@@ -1,5 +1,36 @@
 """Windows 11 Dark Modern Qt stylesheet for VideoSubFinder Modern."""
 
+from __future__ import annotations
+
+import base64
+from pathlib import Path
+import tempfile
+
+# 24x24 anti-aliased light-slate (#cbd5e1) chevron-down PNG icon (works cleanly in dev & PyInstaller)
+_CHEVRON_DOWN_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAABuklEQVRIDbXBPWgUQRgG4PeDawy2csZEgiDiORldRGfBQLDSKtmIIiuI"
+    "DJzaBAsRsUsjdqaQVAlBNyg4FlE3NikERbDYEXTJOMRDC4P5MdhKbK5wiynC4mXPYp6H4BnBM4JnBM8InhE8I3hG8IxQcmpo+OyDmceL"
+    "reXPH2+ON0d/bf5cQ4U99b19k1OzLxuMn7g13hx99/b1KziEbUbGLsiJe5OP4CzbpQ9XLo4IVJh7tqCPDB47CefuxJ3mwrx6iAJhm3pv"
+    "/8DMnHqzr2//ATjW5FrGUYgOEpVmjAcCzvrqj+/XZXx6c2N1BQVCSa0w+2T+PeOBgGNNrmUchShJVJoxHgg41uT66uXzQ+0CHEIHiUoz"
+    "xgMBx5pcyzgK4SQqzRgPBBxrci3jKEQJYQeJSjPGAwHHmlzLOAoTlWaMBwKONbmWcRTiHwgVEpVmjAcCzp+trd+7enp2w7Em1zKOQnRA"
+    "6EKi0ozxQKDEmlzLOAqxA0KXnr5YXDp4qMHhfPvaMpfGzhxFBUKX6r39A/enpp8fbgweb32xn27fuHZuY31tBRUI/6FWaBdqhXYBXSB4"
+    "RvCM4BnBM4JnfwHSMpwZ80ScYwAAAABJRU5ErkJggg=="
+)
+
+
+def _ensure_chevron_icon_url() -> str:
+    """Write the tiny chevron PNG once to system temp so QSS can render crisp dropdown arrows."""
+    icon_path = Path(tempfile.gettempdir()) / "vsf_modern_chevron_down.png"
+    try:
+        if not icon_path.exists() or icon_path.stat().st_size == 0:
+            icon_path.write_bytes(base64.b64decode(_CHEVRON_DOWN_PNG_B64))
+    except OSError:
+        return ""
+    return icon_path.as_posix()
+
+
+_CHEVRON_URL = _ensure_chevron_icon_url()
+
 APP_STYLESHEET = """
 QMainWindow, QWidget {
     background-color: #0f1117;
@@ -124,13 +155,32 @@ QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit {
     padding: 5px 10px;
 }
 
+QComboBox {
+    padding-right: 30px;
+}
+
 QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover, QPlainTextEdit:hover {
     border-color: #38bdf8;
 }
 
 QComboBox::drop-down {
-    border: none;
-    width: 24px;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 26px;
+    border-left: 1px solid #32394e;
+    border-top-right-radius: 5px;
+    border-bottom-right-radius: 5px;
+    background-color: #252b3d;
+}
+
+QComboBox::drop-down:hover {
+    background-color: #313a52;
+}
+
+QComboBox::down-arrow {
+    image: url("__CHEVRON_URL__");
+    width: 14px;
+    height: 14px;
 }
 
 QComboBox QAbstractItemView {
@@ -138,6 +188,7 @@ QComboBox QAbstractItemView {
     color: #f1f5f9;
     selection-background-color: #0284c7;
     border: 1px solid #32394e;
+    padding: 4px;
 }
 
 QCheckBox {
@@ -227,5 +278,5 @@ QSplitter::handle {
 QSplitter::handle:hover {
     background-color: #38bdf8;
 }
-"""
+""".replace("__CHEVRON_URL__", _CHEVRON_URL)
 
