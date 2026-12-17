@@ -362,13 +362,17 @@ def iter_subtitle_segments(
             duration = final_end_ms - active_start_ms
             if duration >= config.min_duration_ms:
                 mid_idx = len(active_frames) // 2
-                rep_frame = active_frames[mid_idx]
-                if config.use_kmeans_filter:
-                    rep_frame = apply_kmeans_text_filter(rep_frame, config.kmeans_clusters)
+                raw_frame = active_frames[mid_idx]
+                rep_frame = (
+                    apply_kmeans_text_filter(raw_frame, config.kmeans_clusters)
+                    if config.use_kmeans_filter
+                    else raw_frame
+                )
                 seg = CandidateSegment(
                     start_ms=active_start_ms,
                     end_ms=final_end_ms,
                     frame_crop_bgr=rep_frame,
+                    raw_crop_bgr=raw_frame,
                 )
         active_start_ms = None
         active_ref_mask = None

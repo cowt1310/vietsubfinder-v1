@@ -79,6 +79,7 @@ class CandidateSegment:
     start_ms: int
     end_ms: int
     frame_crop_bgr: np.ndarray
+    raw_crop_bgr: np.ndarray | None = None
 
 
 @dataclass(slots=True)
@@ -90,6 +91,7 @@ class SubtitleEntry:
     end_ms: int
     text: str
     confidence: float = 1.0
+    crop_jpeg: bytes | None = None
 
 
 def ms_to_srt_timestamp(ms: int) -> str:

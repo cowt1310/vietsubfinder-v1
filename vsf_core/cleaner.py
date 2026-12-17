@@ -25,6 +25,7 @@ class CleanOptions:
     watermark_keywords: list[str] = field(default_factory=lambda: list(DEFAULT_WATERMARK_KEYWORDS))
     remove_gibberish: bool = True
     min_cleanliness_score: float = 0.38
+    preserve_gibberish_for_vision: bool = False
     strip_noise_chars: bool = True
     merge_duplicates: bool = True
     max_merge_gap_ms: int = 1000
@@ -281,25 +282,25 @@ def _are_fuzzy_duplicates(text_a: str, text_b: str, threshold: float) -> bool:
     return SequenceMatcher(None, na, nb).ratio() >= threshold
 
 
-def _pick_cleaner_text(entry_a: SubtitleEntry, entry_b: SubtitleEntry) -> tuple[str, float]:
-    """Choose the higher-quality text between two merged duplicate entries."""
+def _pick_cleaner_entry(entry_a: SubtitleEntry, entry_b: SubtitleEntry) -> SubtitleEntry:
+    """Choose the higher-quality entry (preserving its confidence and crop_jpeg) when merging duplicates."""
     score_a = vietnamese_cleanliness_score(entry_a.text)
     score_b = vietnamese_cleanliness_score(entry_b.text)
     if abs(score_a - score_b) >= 0.04:
-        return (entry_a.text, entry_a.confidence) if score_a > score_b else (entry_b.text, entry_b.confidence)
+        return entry_a if score_a > score_b else entry_b
     if abs(entry_a.confidence - entry_b.confidence) >= 0.03:
-        return (entry_a.text, entry_a.confidence) if entry_a.confidence >= entry_b.confidence else (entry_b.text, entry_b.confidence)
+        return entry_a if entry_a.confidence >= entry_b.confidence else entry_b
     # Prefer properly spaced text over glued text
     words_a = len(entry_a.text.split())
     words_b = len(entry_b.text.split())
     if words_a != words_b:
-        return (entry_a.text, entry_a.confidence) if words_a > words_b else (entry_b.text, entry_b.confidence)
+        return entry_a if words_a > words_b else entry_b
     # Prefer the cue sustained longer on screen (less likely to be a brief fade-in/out glitch)
     dur_a = entry_a.end_ms - entry_a.start_ms
     dur_b = entry_b.end_ms - entry_b.start_ms
     if dur_a != dur_b:
-        return (entry_a.text, entry_a.confidence) if dur_a > dur_b else (entry_b.text, entry_b.confidence)
-    return (entry_a.text, entry_a.confidence) if len(entry_a.text) >= len(entry_b.text) else (entry_b.text, entry_b.confidence)
+        return entry_a if dur_a > dur_b else entry_b
+    return entry_a if len(entry_a.text) >= len(entry_b.text) else entry_b
 
 
 def clean_subtitles_offline(
@@ -331,7 +332,7 @@ def clean_subtitles_offline(
                 )
                 continue
 
-        if opts.remove_gibberish:
+        if opts.remove_gibberish and not opts.preserve_gibberish_for_vision:
             score = vietnamese_cleanliness_score(text)
             if score < opts.min_cleanliness_score:
                 removed_count += 1
@@ -347,7 +348,7 @@ def clean_subtitles_offline(
                 )
                 continue
 
-        if opts.strip_noise_chars:
+        if opts.strip_noise_chars and not opts.preserve_gibberish_for_vision:
             text = clean_surface_noise(text)
             if not text:
                 removed_count += 1
@@ -355,6 +356,10 @@ def clean_subtitles_offline(
                     CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", "Rỗng sau khi dọn ký tự")
                 )
                 continue
+        elif opts.strip_noise_chars:
+            cleaned_tmp = clean_surface_noise(text)
+            if cleaned_tmp:
+                text = cleaned_tmp
 
         cleaned_entry = SubtitleEntry(
             index=item.index,
@@ -362,6 +367,7 @@ def clean_subtitles_offline(
             end_ms=item.end_ms,
             text=text,
             confidence=item.confidence,
+            crop_jpeg=item.crop_jpeg,
         )
         stage1_entries.append((cleaned_entry, orig_text))
 
@@ -378,10 +384,11 @@ def clean_subtitles_offline(
             and _are_fuzzy_duplicates(final_entries[-1].text, cur_entry.text, opts.merge_similarity)
         ):
             prev = final_entries[-1]
-            best_text, best_conf = _pick_cleaner_text(prev, cur_entry)
+            winner = _pick_cleaner_entry(prev, cur_entry)
             prev.end_ms = max(prev.end_ms, cur_entry.end_ms)
-            prev.text = best_text
-            prev.confidence = best_conf
+            prev.text = winner.text
+            prev.confidence = winner.confidence
+            prev.crop_jpeg = winner.crop_jpeg or prev.crop_jpeg or cur_entry.crop_jpeg
             group_originals[-1].append(cur_orig)
             merged_count += 1
         else:
@@ -392,6 +399,7 @@ def clean_subtitles_offline(
                     end_ms=cur_entry.end_ms,
                     text=cur_entry.text,
                     confidence=cur_entry.confidence,
+                    crop_jpeg=cur_entry.crop_jpeg,
                 )
             )
             group_originals.append([cur_orig])

@@ -11,6 +11,7 @@ import cv2
 from vsf_core.detector import iter_subtitle_segments
 from vsf_core.models import ScanConfig, SubtitleEntry, ms_to_srt_timestamp
 from vsf_core.ocr_engine import SubtitleOCREngine
+from vsf_core.vision_cleaner import encode_crop_jpeg
 
 
 _NORM_RE = re.compile(r"[\s\W_]+", flags=re.UNICODE)
@@ -141,6 +142,9 @@ def run_extraction_pipeline(
             if not text:
                 continue
 
+        raw_color = seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
+        crop_jpeg = encode_crop_jpeg(raw_color)
+
         # Live streaming deduplication with previous entry
         if (
             results
@@ -153,6 +157,10 @@ def run_extraction_pipeline(
             if conf > last.confidence:
                 last.text = text
                 last.confidence = conf
+                if crop_jpeg is not None:
+                    last.crop_jpeg = crop_jpeg
+            elif last.crop_jpeg is None and crop_jpeg is not None:
+                last.crop_jpeg = crop_jpeg
             if on_entry_updated:
                 on_entry_updated(last)
         else:
@@ -162,6 +170,7 @@ def run_extraction_pipeline(
                 end_ms=seg.end_ms,
                 text=text,
                 confidence=conf,
+                crop_jpeg=crop_jpeg,
             )
             results.append(entry)
             if save_dir is not None:

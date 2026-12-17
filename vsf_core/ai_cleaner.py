@@ -8,6 +8,7 @@ strictly outside the Git repository under %APPDATA%\\VideoSubFinderModern\\setti
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 import json
 import os
@@ -233,9 +234,12 @@ def _call_gemini_batch(
     notices: list[str] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     status_cb: Callable[[str], None] | None = None,
+    image_jpeg: bytes | None = None,
+    system_prompt: str | None = None,
+    user_prompt_override: str | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Send one batch to Gemini generateContent API.
+    Send one text or vision batch to Gemini generateContent API.
 
     - Automatically rotates across `api_keys` on HTTP 429 / 403 / 503.
     - Retries transient HTTP 503/500/502/504 high-demand spikes with cancellable backoff.
@@ -246,14 +250,24 @@ def _call_gemini_batch(
     if not config.api_keys:
         raise ValueError("Chưa nhập Gemini API Key.")
 
-    user_prompt = (
+    user_prompt = user_prompt_override or (
         f"Ngôn ngữ phụ đề: {config.language_hint}.\n"
         f"Hãy hiệu đính danh sách phụ đề sau và trả về mảng JSON:\n"
         f"{json.dumps(batch_payload, ensure_ascii=False)}"
     )
+    user_parts: list[dict[str, Any]] = [{"text": user_prompt}]
+    if image_jpeg is not None:
+        user_parts.append(
+            {
+                "inlineData": {
+                    "mimeType": "image/jpeg",
+                    "data": base64.b64encode(image_jpeg).decode("ascii"),
+                }
+            }
+        )
     body = {
-        "systemInstruction": {"parts": [{"text": _SYSTEM_PROMPT}]},
-        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "systemInstruction": {"parts": [{"text": system_prompt or _SYSTEM_PROMPT}]},
+        "contents": [{"role": "user", "parts": user_parts}],
         "generationConfig": {
             "temperature": 0.1,
             "responseMimeType": "application/json",
@@ -371,21 +385,34 @@ def _call_openai_compat_batch(
     batch_payload: list[dict[str, Any]],
     config: AICleanerConfig,
     key_cursor: list[int],
+    image_jpeg: bytes | None = None,
+    system_prompt: str | None = None,
+    user_prompt_override: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Send one batch to Ollama Local or any OpenAI-compatible chat completions endpoint."""
+    """Send one text or vision batch to Ollama Local or any OpenAI-compatible chat completions endpoint."""
     base = config.base_url.rstrip("/")
     url = f"{base}/chat/completions"
-    user_prompt = (
+    user_prompt = user_prompt_override or (
         f"Ngôn ngữ phụ đề: {config.language_hint}.\n"
         f"Hãy hiệu đính danh sách phụ đề sau và chỉ trả về mảng JSON:\n"
         f"{json.dumps(batch_payload, ensure_ascii=False)}"
     )
+    user_content: Any
+    if image_jpeg is not None:
+        b64_img = base64.b64encode(image_jpeg).decode("ascii")
+        user_content = [
+            {"type": "text", "text": user_prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"}},
+        ]
+    else:
+        user_content = user_prompt
+
     body = {
         "model": config.model.strip() or "qwen2.5:7b",
         "temperature": 0.1,
         "messages": [
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
+            {"role": "system", "content": system_prompt or _SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
         ],
     }
 
@@ -452,7 +479,9 @@ def proofread_subtitles_with_ai(
             # Preserve remaining unprocessed entries untouched
             for rem in entries[b_idx * batch_size :]:
                 out_entries.append(
-                    SubtitleEntry(len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence)
+                    SubtitleEntry(
+                        len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence, rem.crop_jpeg
+                    )
                 )
                 changes.append(CleanChange("keep", rem.start_ms, rem.end_ms, rem.text, rem.text, "Chưa xử lý (đã dừng)"))
             break
@@ -463,7 +492,9 @@ def proofread_subtitles_with_ai(
                 warnings.append("Đã dừng AI chuẩn hóa giữa chừng theo yêu cầu.")
                 for rem in entries[b_idx * batch_size :]:
                     out_entries.append(
-                        SubtitleEntry(len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence)
+                        SubtitleEntry(
+                            len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence, rem.crop_jpeg
+                        )
                     )
                     changes.append(CleanChange("keep", rem.start_ms, rem.end_ms, rem.text, rem.text, "Chưa xử lý (đã dừng)"))
                 break
@@ -504,7 +535,9 @@ def proofread_subtitles_with_ai(
                 if ai_obj is None:
                     # Missing ID from AI output -> safely keep original
                     out_entries.append(
-                        SubtitleEntry(len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence)
+                        SubtitleEntry(
+                            len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence, orig.crop_jpeg
+                        )
                     )
                     changes.append(CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, orig.text, "Giữ nguyên"))
                     continue
@@ -519,7 +552,9 @@ def proofread_subtitles_with_ai(
                     continue
 
                 out_entries.append(
-                    SubtitleEntry(len(out_entries) + 1, orig.start_ms, orig.end_ms, new_text, orig.confidence)
+                    SubtitleEntry(
+                        len(out_entries) + 1, orig.start_ms, orig.end_ms, new_text, orig.confidence, orig.crop_jpeg
+                    )
                 )
                 if new_text != orig.text:
                     edited_count += 1
@@ -535,7 +570,9 @@ def proofread_subtitles_with_ai(
             warnings.append(str(exc))
             for rem in entries[b_idx * batch_size :]:
                 out_entries.append(
-                    SubtitleEntry(len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence)
+                    SubtitleEntry(
+                        len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence, rem.crop_jpeg
+                    )
                 )
                 changes.append(
                     CleanChange("keep", rem.start_ms, rem.end_ms, rem.text, rem.text, "Giữ nguyên (lỗi cấu hình AI)")
@@ -545,7 +582,9 @@ def proofread_subtitles_with_ai(
             warnings.append(f"Lô {b_idx + 1}/{total_batches} giữ nguyên bản gốc do lỗi: {exc}")
             for orig in batch:
                 out_entries.append(
-                    SubtitleEntry(len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence)
+                    SubtitleEntry(
+                        len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence, orig.crop_jpeg
+                    )
                 )
                 changes.append(
                     CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, orig.text, "Giữ nguyên (lỗi API)")

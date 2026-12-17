@@ -89,6 +89,8 @@ class SubtitleTableWidget(QTableWidget):
         idx_item = QTableWidgetItem(str(row + 1))
         idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        idx_item.setData(Qt.ItemDataRole.UserRole, float(entry.confidence))
+        idx_item.setData(Qt.ItemDataRole.UserRole + 1, entry.crop_jpeg)
 
         start_item = QTableWidgetItem(ms_to_display_time(entry.start_ms))
         start_item.setData(Qt.ItemDataRole.UserRole, entry.start_ms)
@@ -99,7 +101,8 @@ class SubtitleTableWidget(QTableWidget):
         end_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
         text_item = QTableWidgetItem(entry.text)
-        text_item.setToolTip(f"Độ tự tin OCR: {entry.confidence:.0%}")
+        cam_note = " | Đã giữ ảnh màu gốc trong RAM" if entry.crop_jpeg else ""
+        text_item.setToolTip(f"Độ tự tin OCR: {entry.confidence:.0%}{cam_note}")
 
         self.setItem(row, self.COL_INDEX, idx_item)
         self.setItem(row, self.COL_START, start_item)
@@ -173,12 +176,19 @@ class SubtitleTableWidget(QTableWidget):
             end_ms = self._parse_cell_ms(row, self.COL_END, start_ms + 1500)
             if end_ms <= start_ms:
                 end_ms = start_ms + 500
+            idx_item = self.item(row, self.COL_INDEX)
+            conf_val = idx_item.data(Qt.ItemDataRole.UserRole) if idx_item else None
+            crop_val = idx_item.data(Qt.ItemDataRole.UserRole + 1) if idx_item else None
+            confidence = float(conf_val) if isinstance(conf_val, (int, float)) else 1.0
+            crop_jpeg = crop_val if isinstance(crop_val, (bytes, bytearray)) else None
             entries.append(
                 SubtitleEntry(
                     index=len(entries) + 1,
                     start_ms=start_ms,
                     end_ms=end_ms,
                     text=txt,
+                    confidence=confidence,
+                    crop_jpeg=bytes(crop_jpeg) if crop_jpeg is not None else None,
                 )
             )
         return entries

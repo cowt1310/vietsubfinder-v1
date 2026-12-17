@@ -659,7 +659,15 @@ class MainWindow(QMainWindow):
         if not entries:
             return
         lang_hint = self.combo_lang.currentText()
-        dlg = SubtitleCleanerDialog(entries, language_hint=lang_hint, parent=self)
+        video_path = self._video_meta.path if self._video_meta is not None else None
+        roi = self.video_canvas.get_roi() if self._video_meta is not None else None
+        dlg = SubtitleCleanerDialog(
+            entries,
+            language_hint=lang_hint,
+            video_path=video_path,
+            roi=roi,
+            parent=self,
+        )
         if dlg.exec() == SubtitleCleanerDialog.DialogCode.Accepted and dlg.last_report is not None:
             self._push_undo_snapshot()
             rep = dlg.last_report

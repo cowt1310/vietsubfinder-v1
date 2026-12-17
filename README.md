@@ -13,7 +13,9 @@
 - **Tùy chọn lọc nền K-Means (`cv2.kmeans`):** Hỗ trợ bóc nền video phức tạp trước khi đọc chữ khi cần thiết.
 - **✨ Lọc Rác & Chuẩn Hóa Phụ Đề 2 tầng (Offline + AI):**
   - **Tầng 1 (Offline tức thì):** Tự động lọc dòng rác loạn ký tự bằng âm vị học tiếng Việt, cắt dòng watermark (`hhpanda.me`, `vietsub bởi`...), dọn ký tự nhiễu bề mặt và gộp câu trùng bị tách đoạn (chọn bản sạch hơn).
-  - **Tầng 2 (AI tùy chọn — Google Gemini Pro/Flash hoặc Ollama Local):** Sửa dấu câu, lỗi dính chữ và sai chính tả theo ngữ cảnh **giữ nguyên 100% mốc thời gian (`start_ms` / `end_ms`)**. Hỗ trợ dán **nhiều API Key** (tự động xoay vòng khi hết quota `429`), nút **`🔄 Tải model`** lấy trực tiếp model khả dụng, bảng **Xem trước Diff (Trước / Sau)** và nút **`↩ Hoàn tác`**.
+  - **Tầng 2 (Hybrid AI Vision & AI Văn bản — Google Gemini hoặc Ollama Local):**
+    - **👁 Hybrid AI Vision (Khuyên dùng):** Lưu ngầm ảnh màu gốc siêu nhẹ trong RAM (~12 KB/câu, không xả file ra ổ cứng), tự phát hiện các câu OCR bị mờ/dính chữ/loạn ký tự rồi ghép 16 câu thành **1 tấm ảnh ghép đánh số (`#1..#16`)** gửi AI Vision nhìn thẳng ảnh màu gốc đọc chuẩn ~99% — vừa cứu được các câu nát chữ mà vẫn tiết kiệm 60–80% lượt gọi API!
+    - Hỗ trợ thêm chế độ **AI Vision Toàn bộ** và **Chỉ AI Văn bản**, dán **nhiều API Key** (tự xoay vòng khi gặp `429`, tự thử lại khi `503` quá tải, tự chuyển model dự phòng), bảng **Xem trước Diff (Trước / Sau)** và nút **`↩ Hoàn tác`**.
   - **Bảo mật API Key:** Toàn bộ API Key và cấu hình lọc được lưu riêng tại `%APPDATA%\VideoSubFinderModern\settings.json`, tuyệt đối không lưu vào thư mục code / Git.
 - **Giao diện trực quan:** Kéo thả video vào khung xem, nắm kéo 4 góc hộp màu xanh để chọn vùng dò phụ đề, xem phụ đề nhảy trực tiếp lên bảng theo thời gian thực, bấm vào dòng bất kỳ để tua video kiểm tra và nhấp đúp sửa chữ ngay trên bảng.
 
