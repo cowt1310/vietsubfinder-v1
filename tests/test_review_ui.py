@@ -125,3 +125,50 @@ def test_subtitle_review_dialog_filter_edit_delete_and_save() -> None:
         assert reviewed[1].crop_jpeg is not None
     finally:
         dlg.close()
+
+
+def test_subtitle_table_smart_sticky_auto_scroll() -> None:
+    """Verify live extraction pauses auto-scroll when the user scrolls up or clicks a row to inspect."""
+    from vsf_ui.subtitle_table import SubtitleTableWidget
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    table = SubtitleTableWidget()
+    table.resize(520, 220)
+    table.show()
+    app.processEvents()
+    try:
+        for i in range(30):
+            table.add_entry(SubtitleEntry(i + 1, i * 1000, i * 1000 + 800, f"Dòng {i + 1}", 0.95), auto_scroll=True)
+        app.processEvents()
+        sb = table.verticalScrollBar()
+        assert sb.maximum() > 0
+        assert sb.value() == sb.maximum()
+
+        # User scrolls up to inspect earlier rows -> appending new rows must NOT yank back to bottom
+        sb.setValue(4)
+        app.processEvents()
+        assert sb.value() == 4
+        for i in range(30, 40):
+            table.add_entry(SubtitleEntry(i + 1, i * 1000, i * 1000 + 800, f"Dòng {i + 1}", 0.95), auto_scroll=True)
+        app.processEvents()
+        assert sb.value() == 4
+
+        # User scrolls back down to bottom -> sticky auto-scroll resumes
+        sb.setValue(sb.maximum())
+        app.processEvents()
+        table.add_entry(SubtitleEntry(41, 41000, 41800, "Dòng 41", 0.95), auto_scroll=True)
+        app.processEvents()
+        assert sb.value() == sb.maximum()
+
+        # Clicking a row pauses sticky auto-scroll even if scrollbar happened to be at the bottom
+        table._on_cell_clicked(35, table.COL_TEXT)
+        prev_val = sb.value()
+        for i in range(41, 50):
+            table.add_entry(SubtitleEntry(i + 1, i * 1000, i * 1000 + 800, f"Dòng {i + 1}", 0.95), auto_scroll=True)
+        app.processEvents()
+        assert sb.value() == prev_val
+    finally:
+        table.close()
+

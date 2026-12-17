@@ -816,8 +816,12 @@ class MainWindow(QMainWindow):
                 f"Chọn từng dòng để đối chiếu ảnh bên dưới hoặc bấm 'Lọc rác & AI'."
             )
         if self.sub_table.rowCount() > 0:
-            self.sub_table.selectRow(0)
-            self._on_table_row_selected(0)
+            cur = self.sub_table.currentRow()
+            if cur < 0:
+                self.sub_table.selectRow(0)
+                self._on_table_row_selected(0)
+            else:
+                self._on_table_row_selected(cur)
 
     def _on_worker_failed(self, err_msg: str) -> None:
         self._cleanup_worker()

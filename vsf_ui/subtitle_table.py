@@ -54,10 +54,19 @@ class SubtitleTableWidget(QTableWidget):
         self._time_brush = QBrush(QColor("#A1A1AA"))
 
         self._updating_programmatically = False
+        self._sticky_scroll = True
         self.cellClicked.connect(self._on_cell_clicked)
         self.currentCellChanged.connect(self._on_current_cell_changed)
+        self.verticalScrollBar().valueChanged.connect(self._on_vscroll_changed)
+
+    def _on_vscroll_changed(self, value: int) -> None:
+        if self._updating_programmatically:
+            return
+        sb = self.verticalScrollBar()
+        self._sticky_scroll = (sb.maximum() == 0) or (value >= sb.maximum())
 
     def clear_entries(self) -> None:
+        self._sticky_scroll = True
         self.setRowCount(0)
         self.countChanged.emit(0)
         self.rowSelected.emit(-1)
@@ -80,12 +89,15 @@ class SubtitleTableWidget(QTableWidget):
             self.rowSelected.emit(-1)
 
     def add_entry(self, entry: SubtitleEntry, auto_scroll: bool = True) -> None:
+        sb = self.verticalScrollBar()
+        was_at_bottom = (sb.maximum() == 0) or (sb.value() >= sb.maximum())
+        should_scroll = auto_scroll and self._sticky_scroll and was_at_bottom
         self._updating_programmatically = True
         try:
             row = self.rowCount()
             self.insertRow(row)
             self._populate_row(row, entry)
-            if auto_scroll:
+            if should_scroll:
                 self.scrollToBottom()
         finally:
             self._updating_programmatically = False
@@ -152,8 +164,9 @@ class SubtitleTableWidget(QTableWidget):
             text="Nhập phụ đề...",
             confidence=1.0,
         )
-        self.add_entry(entry, auto_scroll=True)
+        self.add_entry(entry, auto_scroll=False)
         last_row = self.rowCount() - 1
+        self.scrollToBottom()
         self.selectRow(last_row)
         self.editItem(self.item(last_row, self.COL_TEXT))
 
@@ -185,6 +198,8 @@ class SubtitleTableWidget(QTableWidget):
             return int(stored) if isinstance(stored, int) else fallback_ms
 
     def _on_cell_clicked(self, row: int, _col: int) -> None:
+        # Pause live auto-scroll when the user clicks a row to inspect/check it during a scan
+        self._sticky_scroll = False
         start_ms = self._parse_cell_ms(row, self.COL_START, 0)
         end_ms = self._parse_cell_ms(row, self.COL_END, start_ms)
         mid_ms = (start_ms + max(start_ms, end_ms)) // 2
