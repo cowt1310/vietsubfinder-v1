@@ -389,6 +389,25 @@ def apply_kmeans_text_filter(bgr_crop: np.ndarray, num_clusters: int = 3) -> np.
     return cv2.cvtColor(out_gray, cv2.COLOR_GRAY2BGR)
 
 
+def _peak_horizontal_band_density(mask: np.ndarray, band_height: int = 44) -> float:
+    """
+    Compute peak stroke density inside a single text-row horizontal slice.
+
+    Height-invariant: ensures tiny 1-2 word cues ('Ta...', 'Sư phụ') keep strong density
+    even when the user draws a tall 25-30% ROI to accommodate 2-line subtitles.
+    """
+    mh, mw = mask.shape[:2]
+    if mh == 0 or mw == 0:
+        return 0.0
+    bh = max(12, min(mh, band_height))
+    row_counts = np.count_nonzero(mask, axis=1)
+    if mh <= bh:
+        return float(np.sum(row_counts)) / float(mh * mw)
+    csum = np.cumsum(np.insert(row_counts, 0, 0))
+    max_px = int(np.max(csum[bh:] - csum[:-bh]))
+    return float(max_px) / float(bh * mw)
+
+
 def iter_subtitle_segments(
     video_path: str | Path,
     config: ScanConfig,
@@ -427,18 +446,23 @@ def iter_subtitle_segments(
     active_last_ms: int = 0
     active_ref_mask: np.ndarray | None = None
     active_ref_sobel: np.ndarray | None = None
-    active_frames: list[np.ndarray] = []
+    active_frames: list[tuple[np.ndarray, float]] = []  # (crop_bgr, peak_band_energy)
     active_stable_hits: int = 0
 
     prev_raw_mask: np.ndarray | None = None
     prev_crop: np.ndarray | None = None
+    prev_energy: float = 0.0
     prev_ms: int = start_ms
 
-    # Static fine-stroke density floor (allows even short 1-word subtitles like "Vâng", "Giết", "Thần")
-    raw_density_thr = min(config.edge_density_threshold, 0.012)
-    static_density_thr = min(config.edge_density_threshold * 0.45, 0.006)
+    # Height-invariant stroke density floors so tiny 1-2 word cues ('Ta...', 'Sư phụ')
+    # are never dropped even when ROI height is 25-30% for 2-line subtitles.
+    raw_density_thr = min(config.edge_density_threshold, 0.008)
+    static_density_thr = min(config.edge_density_threshold * 0.35, 0.0035)
+    peak_band_thr = 0.011
     max_segment_ms = 1400
-    unstable_checkpoint_ms = max(config.min_duration_ms * 2, 560)
+    # Short unstable checkpoint (<= 280ms) prevents brief 300-450ms cues from straddling
+    # two segment boundaries with both midpoints landing outside the cue!
+    unstable_checkpoint_ms = max(config.min_duration_ms, 280)
 
     def build_segment(final_end_ms: int) -> CandidateSegment | None:
         nonlocal active_start_ms, active_ref_mask, active_ref_sobel, active_frames, active_stable_hits
@@ -446,8 +470,16 @@ def iter_subtitle_segments(
         if active_start_ms is not None and active_frames:
             duration = final_end_ms - active_start_ms
             if duration >= config.min_duration_ms:
-                mid_idx = len(active_frames) // 2
-                raw_frame = active_frames[mid_idx]
+                # Pick the midpoint of the high-stroke plateau (>=65% of peak energy)
+                # so cues entering/leaving near a segment edge never sample an empty frame,
+                # while full cues still sample their crisp temporal center!
+                max_energy = max(e for _, e in active_frames)
+                if max_energy > 0.0:
+                    strong_indices = [i for i, (_, e) in enumerate(active_frames) if e >= max_energy * 0.65]
+                else:
+                    strong_indices = list(range(len(active_frames)))
+                best_idx = strong_indices[len(strong_indices) // 2]
+                raw_frame = active_frames[best_idx][0]
                 rep_frame = (
                     apply_kmeans_text_filter(raw_frame, config.kmeans_clusters)
                     if config.use_kmeans_filter
@@ -492,13 +524,18 @@ def iter_subtitle_segments(
             if prev_raw_mask is None:
                 prev_raw_mask = stroke_mask
                 prev_crop = crop.copy()
+                prev_energy = 0.0
                 prev_ms = curr_ms
             else:
                 # Temporal intersection S_fine(t) = M_fine(t-1) & M_fine(t) strips moving background
                 # edges while keeping crisp glyph-level subtitle strokes locked in place!
                 static_mask = cv2.bitwise_and(prev_raw_mask, stroke_mask)
                 static_density = float(np.count_nonzero(static_mask)) / float(static_mask.size)
-                has_text = (raw_density >= raw_density_thr) and (static_density >= static_density_thr)
+                peak_band = _peak_horizontal_band_density(static_mask)
+                has_text = (
+                    (raw_density >= raw_density_thr or peak_band >= peak_band_thr)
+                    and (static_density >= static_density_thr or peak_band >= peak_band_thr)
+                )
 
                 if not has_text:
                     if active_start_ms is not None:
@@ -511,7 +548,11 @@ def iter_subtitle_segments(
                         active_last_ms = curr_ms
                         active_ref_mask = static_mask
                         active_ref_sobel = sobel_x
-                        active_frames = [prev_crop.copy(), crop.copy()] if prev_crop is not None else [crop.copy()]
+                        active_frames = (
+                            [(prev_crop.copy(), prev_energy), (crop.copy(), peak_band)]
+                            if prev_crop is not None
+                            else [(crop.copy(), peak_band)]
+                        )
                         active_stable_hits = 0
                     else:
                         s_iou, _ = _mask_similarity(active_ref_mask, static_mask)  # type: ignore[arg-type]
@@ -541,11 +582,11 @@ def iter_subtitle_segments(
                                 c_area = float(cur_c.size)
                                 ref_cd = float(np.count_nonzero(ref_c)) / c_area
                                 cur_cd = float(np.count_nonzero(cur_c)) / c_area
-                                if max(ref_cd, cur_cd) >= 0.012:
+                                if max(ref_cd, cur_cd) >= 0.010:
                                     c_iou, _ = _mask_similarity(ref_c, cur_c)
                                     c_xor = cv2.bitwise_xor(ref_c, cur_c)
                                     c_delta = float(np.count_nonzero(c_xor)) / c_area
-                                    if c_iou < 0.56 and c_delta >= 0.015:
+                                    if c_iou < 0.56 and c_delta >= 0.012:
                                         center_ok = False
 
                         is_same = (not too_long) and (s_iou >= iou_floor) and sign_ok and center_ok
@@ -553,7 +594,7 @@ def iter_subtitle_segments(
                             span_ms = curr_ms - active_start_ms
                             # Split immediately if we had a genuine stable subtitle run (catches back-to-back
                             # cuts accurately), OR once an unstable high-motion run hits the checkpoint interval
-                            # (~560ms) so fast-panning subtitles are never shredded & dropped into a black hole.
+                            # (~280ms) so fast-panning or brief cues are never shredded or straddled.
                             should_emit_split = (
                                 (active_stable_hits >= 1 and span_ms >= config.min_duration_ms)
                                 or (span_ms >= unstable_checkpoint_ms)
@@ -566,25 +607,26 @@ def iter_subtitle_segments(
                                 active_last_ms = curr_ms
                                 active_ref_mask = static_mask
                                 active_ref_sobel = sobel_x
-                                active_frames = [crop.copy()]
+                                active_frames = [(crop.copy(), peak_band)]
                                 active_stable_hits = 0
                             else:
                                 active_last_ms = curr_ms
                                 active_ref_mask = static_mask
                                 active_ref_sobel = sobel_x
-                                if len(active_frames) < 24:
-                                    active_frames.append(crop.copy())
+                                if len(active_frames) < 32:
+                                    active_frames.append((crop.copy(), peak_band))
                         else:
                             active_last_ms = curr_ms
                             active_stable_hits += 1
-                            if len(active_frames) < 24:
-                                active_frames.append(crop.copy())
+                            if len(active_frames) < 32:
+                                active_frames.append((crop.copy(), peak_band))
                             if len(active_frames) == 3:
                                 active_ref_mask = static_mask
                                 active_ref_sobel = sobel_x
 
                 prev_raw_mask = stroke_mask
                 prev_crop = crop.copy()
+                prev_energy = peak_band
                 prev_ms = curr_ms
 
             if progress_cb and (processed_samples % 6 == 0):

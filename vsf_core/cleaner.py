@@ -26,6 +26,7 @@ class CleanOptions:
     watermark_keywords: list[str] = field(default_factory=lambda: list(DEFAULT_WATERMARK_KEYWORDS))
     remove_gibberish: bool = True
     min_cleanliness_score: float = 0.38
+    min_preserve_gibberish_ms: int = 250  # Never auto-delete >=250ms cues purely for OCR gibberish
     preserve_gibberish_for_vision: bool = False
     strip_noise_chars: bool = True
     merge_duplicates: bool = True
@@ -208,9 +209,17 @@ def vietnamese_cleanliness_score(text: str) -> float:
         elif _is_glued_vietnamese_word(tok):
             # Real Vietnamese syllables missing a space (e.g. "Thấysao?") — preserve for AI spacing!
             valid_tokens += 0.72
-        elif core.isascii() and core.isalpha() and not _has_internal_mixed_case(core) and len(core) <= 14:
+        elif (
+            len(core) >= 2
+            and core.isascii()
+            and core.isalpha()
+            and not _has_internal_mixed_case(core)
+            and len(core) <= 14
+        ):
             # Clean ASCII English loanword (e.g. "Vietsub", "Video", "OK") gets partial credit
-            # unless the whole line is shouting gibberish ALL CAPS
+            # unless the whole line is shouting gibberish ALL CAPS. Single stray consonants
+            # (e.g. "/x", "n:") must NOT receive English credit (valid 1-letter vowels are
+            # already accepted by is_valid_vietnamese_syllable above).
             valid_tokens += 0.35 if core.isupper() and len(core) >= 3 else 0.70
 
     word_ratio = valid_tokens / float(len(tokens))
@@ -333,12 +342,14 @@ def clean_subtitles_offline(
     merged_count = 0
     edited_count = 0
 
-    # Stage 1–3: Per-entry watermark stripping, gibberish dropping, and surface noise cleanup
-    stage1_entries: list[tuple[SubtitleEntry, str]] = []  # (cleaned_entry, original_text)
+    # Stage 1–3: Per-entry watermark stripping, short-noise dropping, and surface noise cleanup
+    stage1_entries: list[tuple[SubtitleEntry, str, str]] = []  # (cleaned_entry, original_text, suspect_note)
 
     for item in entries:
         orig_text = item.text
         text = orig_text
+        duration_ms = max(0, item.end_ms - item.start_ms)
+        suspect_note = ""
 
         if opts.remove_watermarks and opts.watermark_keywords:
             text = _strip_watermark_lines(text, opts.watermark_keywords)
@@ -352,28 +363,38 @@ def clean_subtitles_offline(
         if opts.remove_gibberish and not opts.preserve_gibberish_for_vision:
             score = vietnamese_cleanliness_score(text)
             if score < opts.min_cleanliness_score:
-                removed_count += 1
-                changes.append(
-                    CleanChange(
-                        "removed",
-                        item.start_ms,
-                        item.end_ms,
-                        orig_text,
-                        "",
-                        f"Rác OCR (điểm sạch {score:.0%})",
+                if opts.min_preserve_gibberish_ms > 0 and duration_ms >= opts.min_preserve_gibberish_ms:
+                    # Recall-first safety: keep >=250ms noisy OCR cues (e.g. '/x', 'n:') so Hybrid Vision
+                    # or the user can inspect the original crop instead of losing a real dialogue timestamp!
+                    suspect_note = f"Nghi ngờ lỗi OCR (điểm sạch {score:.0%}, giữ mốc {duration_ms}ms)"
+                else:
+                    removed_count += 1
+                    changes.append(
+                        CleanChange(
+                            "removed",
+                            item.start_ms,
+                            item.end_ms,
+                            orig_text,
+                            "",
+                            f"Rác OCR ngắn {duration_ms}ms (điểm sạch {score:.0%})",
+                        )
                     )
-                )
-                continue
+                    continue
 
-        if opts.strip_noise_chars and not opts.preserve_gibberish_for_vision:
-            text = clean_surface_noise(text)
-            if not text:
-                removed_count += 1
-                changes.append(
-                    CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", "Rỗng sau khi dọn ký tự")
-                )
-                continue
-        elif opts.strip_noise_chars:
+        if opts.strip_noise_chars and not opts.preserve_gibberish_for_vision and not suspect_note:
+            cleaned_tmp = clean_surface_noise(text)
+            if not cleaned_tmp:
+                if opts.min_preserve_gibberish_ms > 0 and duration_ms >= opts.min_preserve_gibberish_ms:
+                    suspect_note = f"Nghi ngờ lỗi OCR (ký tự nhiễu, giữ mốc {duration_ms}ms)"
+                else:
+                    removed_count += 1
+                    changes.append(
+                        CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", "Rỗng sau khi dọn ký tự")
+                    )
+                    continue
+            else:
+                text = cleaned_tmp
+        elif opts.strip_noise_chars and not suspect_note:
             cleaned_tmp = clean_surface_noise(text)
             if cleaned_tmp:
                 text = cleaned_tmp
@@ -386,14 +407,15 @@ def clean_subtitles_offline(
             confidence=item.confidence,
             crop_jpeg=item.crop_jpeg,
         )
-        stage1_entries.append((cleaned_entry, orig_text))
+        stage1_entries.append((cleaned_entry, orig_text, suspect_note))
 
     # Stage 4: Accent-insensitive duplicate merging across consecutive cues
     final_entries: list[SubtitleEntry] = []
-    # Track merged original lines for clean UI diff reporting
+    # Track merged original lines and suspect notes for clean UI diff reporting
     group_originals: list[list[str]] = []
+    group_suspects: list[str] = []
 
-    for cur_entry, cur_orig in stage1_entries:
+    for cur_entry, cur_orig, cur_suspect in stage1_entries:
         if (
             opts.merge_duplicates
             and final_entries
@@ -407,6 +429,8 @@ def clean_subtitles_offline(
             prev.confidence = winner.confidence
             prev.crop_jpeg = winner.crop_jpeg or prev.crop_jpeg or cur_entry.crop_jpeg
             group_originals[-1].append(cur_orig)
+            if not cur_suspect:
+                group_suspects[-1] = ""
             merged_count += 1
         else:
             final_entries.append(
@@ -420,9 +444,10 @@ def clean_subtitles_offline(
                 )
             )
             group_originals.append([cur_orig])
+            group_suspects.append(cur_suspect)
 
-    # Build final diff items for kept/edited/merged rows
-    for entry, orig_list in zip(final_entries, group_originals):
+    # Build final diff items for kept/edited/merged/suspect rows
+    for entry, orig_list, susp_note in zip(final_entries, group_originals, group_suspects):
         if len(orig_list) > 1:
             changes.append(
                 CleanChange(
@@ -454,7 +479,7 @@ def clean_subtitles_offline(
                     end_ms=entry.end_ms,
                     before_text=entry.text,
                     after_text=entry.text,
-                    reason="Giữ nguyên",
+                    reason=susp_note or "Giữ nguyên",
                 )
             )
 

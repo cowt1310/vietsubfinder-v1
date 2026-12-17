@@ -83,7 +83,7 @@ def test_distinct_sentences_with_extra_word_are_not_merged() -> None:
 
 def test_offline_cleaner_removes_gibberish_and_merges_multi_cue_duplicates() -> None:
     entries = [
-        SubtitleEntry(1, 38320, 38800, "_/-_", 0.65),
+        SubtitleEntry(1, 38320, 38500, "_/-_", 0.65),  # 180ms short flash (< 250ms) -> removed
         SubtitleEntry(2, 49720, 49960, "Tuyển thủ Hàn ỳLý Trí Huyền", 0.85),
         SubtitleEntry(3, 49960, 51400, "Tuyển thủ Hàn y Lý Trí Huyền", 0.94),
         SubtitleEntry(4, 150200, 150440, "Châm phắp tốt quá", 0.90),
@@ -97,7 +97,7 @@ def test_offline_cleaner_removes_gibberish_and_merges_multi_cue_duplicates() -> 
     ]
     report = clean_subtitles_offline(entries, CleanOptions())
 
-    # Expect: #1 removed, (#2+#3) merged, (#4+#5) merged, (#6..#9) merged, (#10+#11) merged -> 4 entries
+    # Expect: #1 (<250ms) removed, (#2+#3) merged, (#4+#5) merged, (#6..#9) merged, (#10+#11) merged -> 4 entries
     assert len(report.entries) == 4, f"Got {len(report.entries)}: {[e.text for e in report.entries]}"
     assert report.entries[0].text == "Tuyển thủ Hàn y Lý Trí Huyền"
     assert report.entries[0].start_ms == 49720 and report.entries[0].end_ms == 51400
@@ -106,6 +106,24 @@ def test_offline_cleaner_removes_gibberish_and_merges_multi_cue_duplicates() -> 
     assert report.entries[3].text == "Ông tà không dám lên nữa đâu"
     assert report.entries[3].start_ms == 221680 and report.entries[3].end_ms == 222880
     assert [e.index for e in report.entries] == [1, 2, 3, 4]
+
+
+def test_offline_cleaner_preserves_noisy_cues_at_least_250ms_as_suspect() -> None:
+    """Recall-first contract: >=250ms noisy OCR cues ('/x', 'n:') are kept & flagged; only watermarks & <250ms noise drop."""
+    entries = [
+        SubtitleEntry(1, 10000, 10180, "_/-_", 0.50),  # 180ms flash -> removed
+        SubtitleEntry(2, 15000, 16500, "[Vietsub bởi HHPANDA.ME]", 0.95),  # watermark -> always removed
+        SubtitleEntry(3, 371560, 371999, "/x", 0.55),  # 439ms -> kept & flagged!
+        SubtitleEntry(4, 840000, 840600, "n:", 0.52),  # 600ms -> kept & flagged!
+    ]
+    report = clean_subtitles_offline(entries, CleanOptions())
+    assert len(report.entries) == 2
+    assert [e.text for e in report.entries] == ["/x", "n:"]
+    assert report.entries[0].start_ms == 371560 and report.entries[0].end_ms == 371999
+    assert report.entries[1].start_ms == 840000 and report.entries[1].end_ms == 840600
+    assert report.removed_count == 2
+    suspect_changes = [c for c in report.changes if c.action == "keep" and c.reason.startswith("Nghi ngờ")]
+    assert len(suspect_changes) == 2
 
 
 def test_offline_cleaner_preserves_glued_dialogue_and_prefers_spaced_or_longer_cue() -> None:
@@ -144,19 +162,21 @@ def test_cleaner_dialog_and_main_window_undo_headless(monkeypatch: pytest.Monkey
     assert app is not None
 
     dirty_entries = [
-        SubtitleEntry(1, 1000, 2000, "_/-_", 0.50),
-        SubtitleEntry(2, 3000, 4000, "Tập 238\n[Vietsub bởi HHPANDA.ME]", 0.95),
-        SubtitleEntry(3, 5000, 5400, "Châm phắp tốt quá", 0.85),
-        SubtitleEntry(4, 5600, 6200, "Châm phắp tốt quá", 0.92),
+        SubtitleEntry(1, 1000, 1180, "_/-_", 0.50),  # 180ms short flash -> removed
+        SubtitleEntry(2, 2000, 2500, "/x", 0.55),  # 500ms suspect -> kept & flagged
+        SubtitleEntry(3, 3000, 4000, "Tập 238\n[Vietsub bởi HHPANDA.ME]", 0.95),
+        SubtitleEntry(4, 5000, 5400, "Châm phắp tốt quá", 0.85),
+        SubtitleEntry(5, 5600, 6200, "Châm phắp tốt quá", 0.92),
     ]
 
     dlg = SubtitleCleanerDialog(dirty_entries, language_hint="Tiếng Việt")
     try:
         assert dlg.last_report is not None
-        assert len(dlg.cleaned_entries) == 2
-        assert dlg.cleaned_entries[0].text == "Tập 238"
-        assert dlg.cleaned_entries[1].text == "Châm phắp tốt quá"
-        assert dlg.preview_table.rowCount() == 3  # removed + edited + merged
+        assert len(dlg.cleaned_entries) == 3
+        assert dlg.cleaned_entries[0].text == "/x"
+        assert dlg.cleaned_entries[1].text == "Tập 238"
+        assert dlg.cleaned_entries[2].text == "Châm phắp tốt quá"
+        assert dlg.preview_table.rowCount() == 4  # removed + suspect-kept + edited + merged
         assert dlg.btn_apply.isEnabled()
 
         # Verify multi-key input masking & toggle visibility
@@ -180,12 +200,12 @@ def test_cleaner_dialog_and_main_window_undo_headless(monkeypatch: pytest.Monkey
 
         win._push_undo_snapshot()
         win.sub_table.replace_entries(dlg.cleaned_entries)
-        assert len(win.sub_table.get_entries()) == 2
+        assert len(win.sub_table.get_entries()) == 3
         assert win.btn_undo.isEnabled()
 
         win.on_undo_table()
         restored = win.sub_table.get_entries()
-        assert len(restored) == 4
+        assert len(restored) == 5
         assert restored[0].text == "_/-_"
         assert not win.btn_undo.isEnabled()
     finally:

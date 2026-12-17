@@ -242,7 +242,7 @@ class SubtitleCleanerDialog(QDialog):
         off_hdr.addWidget(lbl_off_sub)
         off_layout.addLayout(off_hdr)
 
-        self.chk_remove_gibberish = QCheckBox("Xóa dòng rác loạn ký tự / lỗi OCR nặng")
+        self.chk_remove_gibberish = QCheckBox("Xóa rác OCR ngắn (< 250ms; giữ mốc ≥ 250ms để đối chiếu/Vision)")
         self.chk_remove_gibberish.setChecked(True)
         off_layout.addWidget(self.chk_remove_gibberish)
 
@@ -842,7 +842,9 @@ class SubtitleCleanerDialog(QDialog):
 
         only_changed = self.chk_only_changed.isChecked()
         rows_to_show = [
-            c for c in self._last_report.changes if (not only_changed) or c.action != "keep"
+            c
+            for c in self._last_report.changes
+            if (not only_changed) or c.action != "keep" or c.reason.startswith("Nghi ngờ")
         ]
 
         badge_map = {
@@ -863,6 +865,8 @@ class SubtitleCleanerDialog(QDialog):
                 label, color = ("Vision sửa", QColor("#C084FC"))
             elif ch.reason.startswith("👁") and ch.action == "removed":
                 label, color = ("Vision xóa", QColor("#F87171"))
+            elif ch.action == "keep" and ch.reason.startswith("Nghi ngờ"):
+                label, color = ("Nghi ngờ (giữ)", QColor("#FBBF24"))
             else:
                 label, color = badge_map.get(ch.action, (ch.action, QColor("#E4E4E7")))
             status_text = f"{label}" + (

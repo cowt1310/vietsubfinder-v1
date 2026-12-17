@@ -59,10 +59,10 @@ class ScanConfig:
     roi: ROIBox = field(default_factory=ROIBox)
     start_ms: int = 0
     end_ms: int = 0  # 0 = until end of video
-    sample_fps: float = 8.0
+    sample_fps: float = 15.0
     edge_density_threshold: float = 0.016
     frame_change_threshold: float = 0.25
-    min_duration_ms: int = 240
+    min_duration_ms: int = 160
     merge_gap_ms: int = 450
     language: str = "vi"
     use_kmeans_filter: bool = False

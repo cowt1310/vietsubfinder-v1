@@ -203,20 +203,21 @@ class SubtitleOCREngine:
             if txt:
                 return txt, conf
 
-        # Fallback for ultra-wide thin banners where a tiny 1-word subtitle (e.g. "Giết")
-        # was swallowed by full-height background boxes in unpadded DBNet: only trigger when
-        # center band has crisp bright-core pixels directly bordered by a dark outline!
-        if (crop_w / float(max(1, crop_h))) > 5.0:
-            center_band = bgr_crop[int(0.15 * crop_h) : int(0.85 * crop_h), int(0.32 * crop_w) : int(0.68 * crop_w)]
+        # Fallback for wide banners where a tiny 1-2 word subtitle ('Ta...', 'Giết', 'Sư phụ')
+        # was missed or swallowed by full-height background boxes in unpadded DBNet:
+        # height-invariant pixel count check works even when ROI is 25-30% tall for 2-line subs!
+        if (crop_w / float(max(1, crop_h))) > 4.2:
+            center_band = bgr_crop[int(0.10 * crop_h) : int(0.92 * crop_h), int(0.28 * crop_w) : int(0.72 * crop_w)]
             if center_band.size > 0:
                 gray_c = cv2.cvtColor(center_band, cv2.COLOR_BGR2GRAY)
-                bright_mask = (gray_c >= 230).astype(np.uint8)
-                bright_ratio = float(np.count_nonzero(bright_mask)) / float(gray_c.size)
-                if 0.012 <= bright_ratio <= 0.45:
-                    dark_mask = gray_c <= 60
+                bright_mask = (gray_c >= 220).astype(np.uint8)
+                bright_px = int(np.count_nonzero(bright_mask))
+                bright_ratio = float(bright_px) / float(gray_c.size)
+                if bright_px >= 55 and bright_ratio <= 0.45:
+                    dark_mask = gray_c <= 70
                     outline_contact = cv2.dilate(bright_mask, np.ones((5, 5), np.uint8)) > 0
-                    contact_ratio = float(np.count_nonzero(outline_contact & dark_mask)) / float(gray_c.size)
-                    if contact_ratio >= 0.006:
+                    contact_px = int(np.count_nonzero(outline_contact & dark_mask))
+                    if contact_px >= 45:
                         # Zoom into center 60% width + 48px vertical padding so DBNet sees 1-word cues clearly
                         sub_crop = bgr_crop[:, int(0.20 * crop_w) : int(0.80 * crop_w)]
                         pad_v = 48

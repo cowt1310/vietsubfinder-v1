@@ -118,22 +118,27 @@ def _ocr_quality_score(text: str, conf: float, language: str) -> float:
 
 
 def _has_outlined_subtitle_signature(bgr_crop: np.ndarray) -> bool:
-    """Fast (~0.1ms) check: bright white glyph core directly bordered by a dark outline in center band."""
+    """
+    Height-invariant check (~0.1ms): bright white glyph core directly bordered by a dark
+    outline in the center band. Uses absolute stroke pixel counts so tiny 1-2 word cues
+    ('Ta...', 'Sư phụ') trigger K-Means rescue even inside tall 25-30% 2-line ROIs!
+    """
     if bgr_crop is None or bgr_crop.size == 0:
         return False
     h, w = bgr_crop.shape[:2]
-    band = bgr_crop[int(0.12 * h) : int(0.90 * h), int(0.15 * w) : int(0.85 * w)]
+    band = bgr_crop[int(0.08 * h) : int(0.94 * h), int(0.15 * w) : int(0.85 * w)]
     if band.size == 0:
         return False
     gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
-    bright = (gray >= 225).astype(np.uint8)
-    bright_ratio = float(np.count_nonzero(bright)) / float(gray.size)
-    if not (0.005 <= bright_ratio <= 0.45):
+    bright = (gray >= 220).astype(np.uint8)
+    bright_px = int(np.count_nonzero(bright))
+    bright_ratio = float(bright_px) / float(gray.size)
+    if bright_px < 55 or bright_ratio > 0.45:
         return False
-    dark = gray <= 65
+    dark = gray <= 70
     ring = cv2.dilate(bright, np.ones((5, 5), np.uint8)) > 0
-    contact_ratio = float(np.count_nonzero(ring & dark)) / float(gray.size)
-    return contact_ratio >= 0.005
+    contact_px = int(np.count_nonzero(ring & dark))
+    return contact_px >= 45
 
 
 def run_extraction_pipeline(

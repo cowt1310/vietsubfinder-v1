@@ -348,8 +348,10 @@ class MainWindow(QMainWindow):
         lbl_fps_opt.setObjectName("MutedLabel")
         self.spin_sample_fps = QSpinBox()
         self.spin_sample_fps.setRange(2, 30)
-        self.spin_sample_fps.setValue(8)
-        self.spin_sample_fps.setToolTip("8 FPS cho độ chính xác ~120ms và tốc độ quét rất nhanh.")
+        self.spin_sample_fps.setValue(15)
+        self.spin_sample_fps.setToolTip(
+            "15 FPS (~67–80ms/nhịp) giúp bắt trọn cả câu ngắn 0.3s (Recall tối đa). Giảm xuống 8–10 FPS nếu muốn quét nhanh hơn."
+        )
         opts_grid.addWidget(lbl_fps_opt, 1, 0)
         opts_grid.addWidget(self.spin_sample_fps, 1, 1)
 
