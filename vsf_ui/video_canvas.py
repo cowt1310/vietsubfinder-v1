@@ -246,26 +246,34 @@ class VideoCanvasWidget(QWidget):
             pt = pts[key]
             painter.drawRoundedRect(QRectF(pt.x() - 2.5, pt.y() - 9, 5, 18), 2.5, 2.5)
 
-        # Frosted dark floating ROI pill with live percentage readout
+        # Frosted dark floating ROI pill with live percentage readout & 2-line height hint
         w_pct = max(1, round((self._roi.right - self._roi.left) * 100))
         h_pct = max(1, round((self._roi.bottom - self._roi.top) * 100))
-        label_text = f"Vùng phụ đề ROI  •  {w_pct}% × {h_pct}%"
+        narrow_roi = h_pct < 18
+        label_text = (
+            f"Vùng phụ đề ROI  •  {w_pct}% × {h_pct}%  •  Nên ≥ 20% để đủ sub 2 dòng"
+            if narrow_roi
+            else f"Vùng phụ đề ROI  •  {w_pct}% × {h_pct}%"
+        )
         painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
         fm = painter.fontMetrics()
         tw = fm.horizontalAdvance(label_text) + 26
         th = fm.height() + 8
         pill_y = srect.top() - th - 6 if srect.top() - th - 6 >= vrect.top() else srect.top() + 6
         pill_rect = QRectF(srect.left(), pill_y, min(tw, vrect.width()), th)
-        painter.setPen(QPen(QColor(56, 189, 248, 120), 1.0))
+        pill_border = QColor(245, 158, 11, 155) if narrow_roi else QColor(56, 189, 248, 120)
+        dot_color = QColor("#FBBF24") if narrow_roi else QColor("#38BDF8")
+        txt_color = QColor("#FDE68A") if narrow_roi else QColor("#E0F2FE")
+        painter.setPen(QPen(pill_border, 1.0))
         painter.setBrush(QColor(9, 10, 14, 224))
         painter.drawRoundedRect(pill_rect, 6, 6)
 
         # Status dot inside pill
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#38BDF8"))
+        painter.setBrush(dot_color)
         painter.drawEllipse(QPointF(pill_rect.left() + 10, pill_rect.center().y()), 3.0, 3.0)
 
-        painter.setPen(QColor("#E0F2FE"))
+        painter.setPen(txt_color)
         text_rect = pill_rect.adjusted(17, 0, -6, 0)
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label_text)
 

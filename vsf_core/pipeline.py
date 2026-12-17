@@ -42,8 +42,23 @@ def are_texts_equivalent(text_a: str, text_b: str, threshold: float = 0.85) -> b
         return True
     if min(len(na), len(nb)) <= 2:
         return False
-    if min(len(na), len(nb)) >= 4 and strip_vietnamese_accents(na) == strip_vietnamese_accents(nb):
+    na_ascii = strip_vietnamese_accents(na)
+    nb_ascii = strip_vietnamese_accents(nb)
+    if min(len(na_ascii), len(nb_ascii)) >= 4 and na_ascii == nb_ascii:
         return True
+    # Preserve two distinct clean multi-word sentences where one adds/removes a whole word
+    # (e.g. "Chàng ấy thế nào rồi?" vs "Giờ chàng ấy thế nào rồi?").
+    words_a = text_a.strip().split()
+    words_b = text_b.strip().split()
+    if (
+        len(words_a) >= 3
+        and len(words_b) >= 3
+        and len(words_a) != len(words_b)
+        and abs(len(na_ascii) - len(nb_ascii)) >= 2
+        and vietnamese_cleanliness_score(text_a) >= 0.90
+        and vietnamese_cleanliness_score(text_b) >= 0.90
+    ):
+        return False
     return SequenceMatcher(None, na, nb).ratio() >= threshold
 
 

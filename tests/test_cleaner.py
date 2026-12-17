@@ -55,12 +55,30 @@ def test_offline_cleaner_strips_watermark_subline_without_losing_valid_line() ->
     entries = [
         SubtitleEntry(1, 11200, 14680, "Tập 238\n[Vietsub bởi HHPANDA.ME]", 0.95),
         SubtitleEntry(2, 15000, 16000, "[Vietsub bởi HHPANDA.ME]", 0.92),
+        SubtitleEntry(3, 16500, 17500, "Xem tại HHPANDA.ST", 0.90),
     ]
     report = clean_subtitles_offline(entries, CleanOptions())
     assert len(report.entries) == 1
     assert report.entries[0].text == "Tập 238"
-    assert report.removed_count == 1
+    assert report.removed_count == 2
     assert report.edited_count == 1
+
+
+def test_distinct_sentences_with_extra_word_are_not_merged() -> None:
+    """Regression test: 'Chàng ấy thế nào rồi?' followed by 'Giờ chàng ấy thế nào rồi?' must remain 2 cues."""
+    from vsf_core.pipeline import are_texts_equivalent
+
+    a = "Chàng ấy thế nào rồi?"
+    b = "Giờ chàng ấy thế nào rồi?"
+    assert not are_texts_equivalent(a, b)
+
+    entries = [
+        SubtitleEntry(1, 835320, 836280, a, 0.98),
+        SubtitleEntry(2, 836600, 837600, b, 0.98),
+    ]
+    report = clean_subtitles_offline(entries, CleanOptions())
+    assert len(report.entries) == 2
+    assert [e.text for e in report.entries] == [a, b]
 
 
 def test_offline_cleaner_removes_gibberish_and_merges_multi_cue_duplicates() -> None:

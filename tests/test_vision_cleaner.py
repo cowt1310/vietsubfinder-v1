@@ -44,14 +44,18 @@ def test_encode_crop_jpeg_and_build_contact_sheet_dimensions() -> None:
 
 def test_is_suspect_for_vision_flags_garbled_glued_and_low_conf_only() -> None:
     clean_high = SubtitleEntry(1, 0, 1000, "Tôi còn không nhìn rõ châm trong tay cô ấy", confidence=0.96)
-    glued = SubtitleEntry(2, 1000, 2000, "Tôi cho ôngmộtcở hội rattầy", confidence=0.92)
-    garbled = SubtitleEntry(3, 2000, 3000, "Tẫt cảtkọpIệ", confidence=0.91)
-    low_conf = SubtitleEntry(4, 3000, 4000, "Châm bằng hai tay", confidence=0.72)
+    short_real_word = SubtitleEntry(2, 0, 600, "Ai?", confidence=0.96)
+    glued = SubtitleEntry(3, 1000, 2000, "Tôi cho ôngmộtcở hội rattầy", confidence=0.92)
+    garbled = SubtitleEntry(4, 2000, 3000, "Tẫt cảtkọpIệ", confidence=0.91)
+    low_conf = SubtitleEntry(5, 3000, 4000, "Châm bằng hai tay", confidence=0.72)
+    brief_single_letter = SubtitleEntry(6, 4000, 4600, "À", confidence=0.95)
 
     assert not is_suspect_for_vision(clean_high)
+    assert not is_suspect_for_vision(short_real_word)
     assert is_suspect_for_vision(glued)
     assert is_suspect_for_vision(garbled)
     assert is_suspect_for_vision(low_conf)
+    assert is_suspect_for_vision(brief_single_letter)
 
 
 def test_hybrid_vision_rescues_suspects_with_image_and_polishes_rest_with_text() -> None:

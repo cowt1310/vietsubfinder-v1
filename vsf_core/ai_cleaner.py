@@ -40,11 +40,12 @@ Nhiệm vụ của bạn là sửa lỗi nhận diện chữ (OCR) cho danh sác
 [{"id": 1, "text": "..."}, ...]
 
 Quy tắc bắt buộc:
-1. Chỉ sửa lỗi OCR: lỗi sai dấu thanh tiếng Việt (ví dụ "Khống hổ" -> "Không hổ", "Chầm Vương" -> "Châm Vương"), lỗi nuốt/thiếu phụ âm cuối hoặc sai cụm từ cố định (ví dụ "cỏ con" -> "cỏn con", "bản lĩ" -> "bản lĩnh"), lỗi dính từ ("ôngmộtcở hội rattầy" -> "ông một cơ hội ra tay"), lỗi nhầm ký tự ("VậM" -> "Vậy", "cô ấg" -> "cô ấy"), ký tự rác thừa.
-2. GIỮ NGUYÊN ý nghĩa, văn phong nhân vật và giữ nguyên ngôn ngữ gốc (không dịch sang ngôn ngữ khác).
-3. Nếu một dòng hoàn toàn là rác OCR vô nghĩa không thể hiểu hoặc là dòng credit/watermark web phim, đặt "drop": true và "text": "".
-4. KHÔNG được thêm, bớt hay đổi số "id". Trả về ĐÚNG số lượng phần tử và đúng từng "id".
-5. Chỉ trả về duy nhất một mảng JSON hợp lệ có cấu trúc:
+1. Chỉ sửa lỗi OCR: lỗi sai dấu thanh tiếng Việt (ví dụ "Khống hổ" -> "Không hổ", "Chầm Vương" -> "Châm Vương", "nói rẽ" -> "nói rõ", "mỗi hận" -> "mối hận"), lỗi nuốt/thiếu phụ âm cuối hoặc sai cụm từ cố định (ví dụ "cỏ con" -> "cỏn con", "bản lĩ" -> "bản lĩnh"), lỗi dính từ ("ôngmộtcở hội rattầy" -> "ông một cơ hội ra tay"), lỗi nhầm ký tự ("VậM" -> "Vậy", "cô ấg" -> "cô ấy"), ký tự rác thừa. Ưu tiên sửa dấu/chữ sát mặt chữ OCR nhất, KHÔNG tự bịa từ mới làm lệch nghĩa gốc (ví dụ "nguời mỗi hận" -> "nguôi mối hận", không đổi thành "nguôi ngoai hận").
+2. Kiểm tra nhất quán đại từ ngôi thứ hai trong phim cổ trang/tiên hiệp: khi bối cảnh thoại dùng xưng hô cổ trang ("ta", "huynh", "muội", "sư phụ", "tiểu tử", "đại nhân", "tiền bối"...) và nhân vật đang gọi trực tiếp đối phương, sửa lỗi OCR "người" -> "ngươi" (ví dụ "Người đi theo..." -> "Ngươi đi theo...", "chủ nhân nhà người" -> "chủ nhân nhà ngươi", "ta đưa người về" -> "ta đưa ngươi về"). KHÔNG đổi danh từ chỉ con người nói chung ("một người", "người đời", "không một bóng người").
+3. GIỮ NGUYÊN ý nghĩa, văn phong nhân vật, ngôn ngữ gốc (không dịch sang ngôn ngữ khác) và giữ dấu ba chấm "..." ở cuối các câu nói ngập ngừng/bỏ lửng.
+4. Nếu một dòng hoàn toàn là rác OCR vô nghĩa (kể cả ký tự đơn lẻ rời rạc như "À", "Ạ", "Ơ." do nhiễu nền không ăn nhập ngữ cảnh) hoặc là dòng credit/watermark web phim, đặt "drop": true và "text": "".
+5. KHÔNG được thêm, bớt hay đổi số "id". Trả về ĐÚNG số lượng phần tử và đúng từng "id".
+6. Chỉ trả về duy nhất một mảng JSON hợp lệ có cấu trúc:
 [{"id": 1, "text": "câu đã sửa sạch", "drop": false}]"""
 
 

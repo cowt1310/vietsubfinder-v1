@@ -31,8 +31,8 @@ _VISION_SYSTEM_PROMPT = """Bạn là chuyên gia đọc phụ đề phim (Hardsu
 
 Quy tắc bắt buộc:
 1. Nhìn trực tiếp từng dải ảnh màu gốc theo ĐÚNG số thứ tự #1 đến #N và chép lại chính xác câu phụ đề xuất hiện trong dải đó.
-2. Gõ chuẩn 100% dấu tiếng Việt, tách từ tự nhiên, đúng chính tả và giữ nguyên ngôn ngữ gốc (không dịch).
-3. Nếu một dải ảnh KHÔNG có phụ đề, chỉ có nhiễu nền, hoặc chỉ chứa logo/watermark web phim (ví dụ HHPANDA.ME, Vietsub bởi...) -> đặt "drop": true và "text": "".
+2. Gõ chuẩn 100% dấu tiếng Việt, phân biệt chính xác "ngươi" vs "người", tách từ tự nhiên, giữ đúng dấu ba chấm "..." nếu trên ảnh có "...", và giữ nguyên ngôn ngữ gốc (không dịch).
+3. Nếu một dải ảnh KHÔNG có phụ đề, chỉ có nhiễu nền, hoặc chỉ chứa logo/watermark web phim (ví dụ HHPANDA.ME, HHPANDA.ST, Vietsub bởi...) -> đặt "drop": true và "text": "".
 4. Nếu một dải vừa có câu thoại vừa dính watermark web phim -> chỉ giữ câu thoại, bỏ watermark.
 5. KHÔNG được bỏ sót hoặc gộp số id. Trả về ĐÚNG đủ N phần tử theo thứ tự id từ 1 đến N.
 6. Chỉ trả về duy nhất một mảng JSON hợp lệ theo mẫu:
@@ -100,16 +100,30 @@ def extract_missing_crops_from_video(
     return extracted
 
 
+def is_isolated_single_letter_cue(entry: SubtitleEntry, max_duration_ms: int = 1200) -> bool:
+    """
+    Detect brief isolated 1-letter cues (e.g. 'À', 'A.', 'Ạ', 'Ơ.') that frequently arise
+    from background noise rather than real dialogue (preserves 2+ letter words like 'Ai?', 'Ta', 'Đi').
+    """
+    letters = [ch for ch in entry.text if ch.isalpha()]
+    if len(letters) != 1:
+        return False
+    dur = max(0, entry.end_ms - entry.start_ms)
+    return dur <= max_duration_ms or entry.confidence < 0.92
+
+
 def is_suspect_for_vision(
     entry: SubtitleEntry,
     cleanliness_threshold: float = 0.90,
     confidence_threshold: float = 0.85,
 ) -> bool:
     """
-    Return True when an OCR subtitle cue is noisy, glued, garbled, or low-confidence
-    and therefore benefits from AI Vision re-reading the original RGB crop.
+    Return True when an OCR subtitle cue is noisy, glued, garbled, brief 1-letter noise,
+    or low-confidence and therefore benefits from AI Vision re-reading / Visual QC review.
     """
     if not entry.text.strip():
+        return True
+    if is_isolated_single_letter_cue(entry):
         return True
     if entry.confidence < confidence_threshold:
         return True

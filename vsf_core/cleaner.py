@@ -11,6 +11,7 @@ from vsf_core.models import SubtitleEntry
 
 DEFAULT_WATERMARK_KEYWORDS: tuple[str, ...] = (
     "hhpanda.me",
+    "hhpanda.st",
     "vietsub bởi",
     "vietsub duy nhất",
     "subteam",
@@ -281,6 +282,19 @@ def _are_fuzzy_duplicates(text_a: str, text_b: str, threshold: float) -> bool:
     if na == nb:
         return True
     if min(len(na), len(nb)) <= 3:
+        return False
+    # Never merge two distinct clean sentences that differ by a whole added/removed word
+    # (e.g. "Chàng ấy thế nào rồi?" followed by "Giờ chàng ấy thế nào rồi?").
+    words_a = text_a.strip().split()
+    words_b = text_b.strip().split()
+    if (
+        len(words_a) >= 3
+        and len(words_b) >= 3
+        and len(words_a) != len(words_b)
+        and abs(len(na) - len(nb)) >= 2
+        and vietnamese_cleanliness_score(text_a) >= 0.90
+        and vietnamese_cleanliness_score(text_b) >= 0.90
+    ):
         return False
     return SequenceMatcher(None, na, nb).ratio() >= threshold
 
