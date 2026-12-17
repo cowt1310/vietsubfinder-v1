@@ -72,7 +72,10 @@ _VI_SYLLABLE_RE = re.compile(
     rf"^(?:ngh|ng|nh|ch|gh|gi|kh|ph|qu|th|tr|[bcdghklmnpqrstvx])?(?:{_VI_NUCLEI})(?:ch|ng|nh|[cmnpt])?$"
 )
 # Impossible Vietnamese vowel combinations with horn/breve/circumflex (e.g. "ưe" in "Đứe", "ưấ" in "gưất")
-_BAD_VI_VOWEL_RE = re.compile(r"[ưừứửữự][eèéẻẽẹêềếểễệaàáảãạ]|[ăằắẳẵặ][aeiouy]|[ơờớởỡợ][aeiouy]")
+# Preserves valid Vietnamese diphthongs "ưa" (nửa, lửa, Hứa), "ơi" (người, trời, với, mới), "ưu" (cứu).
+_BAD_VI_VOWEL_RE = re.compile(
+    r"[ưừứửữự][eèéẻẽẹêềếểễệâầấẩẫậăằắẳẵặ]|[ăằắẳẵặ][aeiouy]|[ơờớởỡợ][aeouy]"
+)
 
 
 def strip_vietnamese_accents(text: str) -> str:

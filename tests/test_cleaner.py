@@ -26,6 +26,7 @@ def test_cleanliness_score_separates_real_vietnamese_from_ocr_gibberish() -> Non
         "Sao nào?",
         "Tối lên",
         "Thấysao?",
+        "Ông Hứa nửa người nửa ma mới cứu lửa trời",
         "Ông chuẩn bị xong 5 tỷ chưa?",
         "Số châm hợp lệ, 169 châm",
     ):
