@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 import traceback
 import cv2
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -43,9 +44,25 @@ from vsf_core.pipeline import run_extraction_pipeline
 from vsf_core.vision_cleaner import encode_crop_jpeg
 from vsf_ui.cleaner_dialog import SubtitleCleanerDialog
 from vsf_ui.crop_inspector import CropInspectorWidget
+from vsf_ui.icons import get_icon, render_svg_pixmap
 from vsf_ui.review_dialog import SubtitleReviewDialog
 from vsf_ui.subtitle_table import SubtitleTableWidget
 from vsf_ui.video_canvas import VideoCanvasWidget
+
+
+def _elide_middle(text: str, max_chars: int = 38) -> str:
+    """Shorten long filenames cleanly in the middle so extensions & metadata remain readable."""
+    if len(text) <= max_chars:
+        return text
+    keep_tail = 12
+    keep_head = max(8, max_chars - keep_tail - 1)
+    return f"{text[:keep_head]}…{text[-keep_tail:]}"
+
+
+def _clean_device_label(raw: str) -> str:
+    """Strip legacy emoji prefixes from provider labels so vector icon badges render cleanly."""
+    cleaned = raw.lstrip("⚡🖥️💻🚀 ").strip()
+    return cleaned or "CPU"
 
 
 class ExtractionWorker(QThread):
@@ -107,8 +124,9 @@ class MainWindow(QMainWindow):
 
     def __init__(self, icon_path: Path | None = None) -> None:
         super().__init__()
-        self.setWindowTitle("VideoSubFinder Modern — Tách Hardsub & AI OCR")
-        self.resize(1280, 780)
+        self.setWindowTitle("VideoSubFinder Studio — Tách Hardsub & AI Vision OCR")
+        self.resize(1340, 810)
+        self.setMinimumSize(1120, 680)
         if icon_path and icon_path.exists():
             self.setWindowIcon(QIcon(str(icon_path)))
 
@@ -128,7 +146,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         _, badge = detect_compute_provider(prefer_gpu=True)
-        self.lbl_device_badge.setText(badge)
+        self._set_device_badge(badge)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -140,45 +158,90 @@ class MainWindow(QMainWindow):
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
 
-        # 1. Top Header Bar
+        # 1. Top Studio Chrome Bar
         top_bar = QFrame()
         top_bar.setObjectName("TopBar")
         top_layout = QHBoxLayout(top_bar)
         top_layout.setContentsMargins(16, 10, 16, 10)
-        top_layout.setSpacing(12)
+        top_layout.setSpacing(10)
 
-        lbl_title = QLabel("🎬 VideoSubFinder Modern")
+        # Brand emblem + wordmark + STUDIO pill
+        brand_wrap = QHBoxLayout()
+        brand_wrap.setSpacing(9)
+
+        lbl_emblem = QLabel()
+        lbl_emblem.setFixedSize(30, 30)
+        lbl_emblem.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_emblem.setPixmap(render_svg_pixmap("brand_film", "#FFFFFF", 16, stroke_width=2.0))
+        lbl_emblem.setStyleSheet(
+            "background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #6366F1, stop:1 #4338CA); "
+            "border: 1px solid #818CF8; border-radius: 8px;"
+        )
+
+        lbl_title = QLabel("VideoSubFinder")
         lbl_title.setObjectName("AppTitle")
 
-        self.lbl_device_badge = QLabel("⚡ GPU DirectML")
+        lbl_tag = QLabel("STUDIO")
+        lbl_tag.setObjectName("BrandTag")
+
+        brand_wrap.addWidget(lbl_emblem)
+        brand_wrap.addWidget(lbl_title)
+        brand_wrap.addWidget(lbl_tag)
+
+        # Hardware acceleration pill (vector icon + clean text)
+        device_pill = QFrame()
+        device_pill.setObjectName("DevicePill")
+        dev_lay = QHBoxLayout(device_pill)
+        dev_lay.setContentsMargins(9, 4, 11, 4)
+        dev_lay.setSpacing(5)
+
+        self._lbl_device_icon = QLabel()
+        self._lbl_device_icon.setFixedSize(14, 14)
+        self._lbl_device_icon.setPixmap(render_svg_pixmap("bolt", "#38BDF8", 13, stroke_width=2.1))
+
+        self.lbl_device_badge = QLabel("GPU DirectML")
         self.lbl_device_badge.setObjectName("DeviceBadge")
+        dev_lay.addWidget(self._lbl_device_icon)
+        dev_lay.addWidget(self.lbl_device_badge)
 
-        self.lbl_video_info = QLabel("Chưa mở video")
-        self.lbl_video_info.setObjectName("MutedLabel")
+        # Elided media info pill
+        self.lbl_video_info = QLabel("Chưa mở video — Kéo thả file vào khung bên dưới")
+        self.lbl_video_info.setObjectName("VideoInfoPill")
+        self.lbl_video_info.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.lbl_video_info.setMinimumWidth(140)
 
-        self.btn_open_video = QPushButton("📂 Mở Video")
+        # Top-right file actions
+        self.btn_open_video = QPushButton(" Mở Video")
+        self.btn_open_video.setIcon(get_icon("folder_open", "#E4E4E7", 15))
+        self.btn_open_video.setIconSize(QSize(15, 15))
         self.btn_open_video.clicked.connect(self.on_open_video_dialog)
 
-        self.btn_import_srt = QPushButton("📥 Nhập .SRT")
+        self.btn_import_srt = QPushButton(" Nhập .SRT")
+        self.btn_import_srt.setIcon(get_icon("import_file", "#E4E4E7", 15))
+        self.btn_import_srt.setIconSize(QSize(15, 15))
         self.btn_import_srt.clicked.connect(self.on_import_srt)
 
-        self.btn_export_srt = QPushButton("💾 Xuất file .SRT")
+        self.btn_export_srt = QPushButton(" Xuất .SRT")
         self.btn_export_srt.setObjectName("PrimaryBtn")
+        self.btn_export_srt.setIcon(get_icon("export_save", "#FFFFFF", 15))
+        self.btn_export_srt.setIconSize(QSize(15, 15))
         self.btn_export_srt.setEnabled(False)
         self.btn_export_srt.clicked.connect(self.on_export_srt)
 
-        top_layout.addWidget(lbl_title)
-        top_layout.addWidget(self.lbl_device_badge)
-        top_layout.addSpacing(8)
+        top_layout.addLayout(brand_wrap)
+        top_layout.addSpacing(4)
+        top_layout.addWidget(device_pill)
+        top_layout.addSpacing(4)
         top_layout.addWidget(self.lbl_video_info, 1)
         top_layout.addWidget(self.btn_open_video)
         top_layout.addWidget(self.btn_import_srt)
         top_layout.addWidget(self.btn_export_srt)
         root_layout.addWidget(top_bar)
 
-        # 2. Main Horizontal Splitter (Left: Video & Settings | Right: Subtitle Table)
+        # 2. Main Horizontal Splitter (Left: Cinema & Config | Right: Subtitle Studio)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setContentsMargins(14, 12, 14, 10)
+        splitter.setHandleWidth(10)
 
         # --- Left Pane ---
         left_card = QFrame()
@@ -191,12 +254,16 @@ class MainWindow(QMainWindow):
         self.video_canvas.videoFileDropped.connect(self.load_video)
         left_layout.addWidget(self.video_canvas, 1)
 
-        # Timeline Scrubbing Row
+        # NLE Transport Row
         timeline_row = QHBoxLayout()
-        timeline_row.setSpacing(8)
+        timeline_row.setSpacing(10)
 
-        self.btn_play = QPushButton("▶")
-        self.btn_play.setFixedWidth(38)
+        self.btn_play = QPushButton()
+        self.btn_play.setObjectName("IconBtn")
+        self.btn_play.setIcon(get_icon("play", "#F4F4F5", 14))
+        self.btn_play.setIconSize(QSize(14, 14))
+        self.btn_play.setFixedSize(34, 32)
+        self.btn_play.setToolTip("Phát / Tạm dừng xem trước")
         self.btn_play.setEnabled(False)
         self.btn_play.clicked.connect(self.on_toggle_play)
 
@@ -206,7 +273,7 @@ class MainWindow(QMainWindow):
         self.slider_timeline.valueChanged.connect(self.on_timeline_scrubbed)
 
         self.lbl_time = QLabel("00:00:00.000 / 00:00:00.000")
-        self.lbl_time.setObjectName("MutedLabel")
+        self.lbl_time.setObjectName("MonoTimeLabel")
 
         timeline_row.addWidget(self.btn_play)
         timeline_row.addWidget(self.slider_timeline, 1)
@@ -215,17 +282,23 @@ class MainWindow(QMainWindow):
 
         # Trim Range Row
         trim_row = QHBoxLayout()
-        trim_row.setSpacing(8)
+        trim_row.setSpacing(6)
 
-        self.btn_set_start = QPushButton("[ Đặt điểm đầu")
+        self.btn_set_start = QPushButton(" Điểm đầu")
+        self.btn_set_start.setIcon(get_icon("trim_start", "#A1A1AA", 14))
+        self.btn_set_start.setIconSize(QSize(14, 14))
         self.btn_set_start.setEnabled(False)
         self.btn_set_start.clicked.connect(self.on_set_trim_start)
 
-        self.btn_set_end = QPushButton("Đặt điểm cuối ]")
+        self.btn_set_end = QPushButton(" Điểm cuối")
+        self.btn_set_end.setIcon(get_icon("trim_end", "#A1A1AA", 14))
+        self.btn_set_end.setIconSize(QSize(14, 14))
         self.btn_set_end.setEnabled(False)
         self.btn_set_end.clicked.connect(self.on_set_trim_end)
 
-        self.btn_reset_trim = QPushButton("↺ Toàn bộ video")
+        self.btn_reset_trim = QPushButton(" Toàn bộ")
+        self.btn_reset_trim.setIcon(get_icon("reset", "#A1A1AA", 13))
+        self.btn_reset_trim.setIconSize(QSize(13, 13))
         self.btn_reset_trim.setEnabled(False)
         self.btn_reset_trim.clicked.connect(self.on_reset_trim)
 
@@ -239,63 +312,105 @@ class MainWindow(QMainWindow):
         trim_row.addWidget(self.lbl_trim_range)
         left_layout.addLayout(trim_row)
 
-        # Scan Options Grid
+        # Scan Configuration SubCard
         opts_frame = QFrame()
-        opts_frame.setObjectName("Card")
-        opts_grid = QGridLayout(opts_frame)
-        opts_grid.setContentsMargins(12, 10, 12, 10)
-        opts_grid.setHorizontalSpacing(12)
-        opts_grid.setVerticalSpacing(8)
+        opts_frame.setObjectName("SubCard")
+        opts_outer = QVBoxLayout(opts_frame)
+        opts_outer.setContentsMargins(12, 10, 12, 11)
+        opts_outer.setSpacing(9)
 
-        opts_grid.addWidget(QLabel("Ngôn ngữ & Chế độ OCR:"), 0, 0)
+        opts_hdr = QHBoxLayout()
+        opts_hdr.setSpacing(6)
+        lbl_opts_ic = QLabel()
+        lbl_opts_ic.setPixmap(render_svg_pixmap("sliders", "#71717A", 13, stroke_width=2.0))
+        lbl_opts_ic.setFixedSize(14, 14)
+        lbl_opts_title = QLabel("CẤU HÌNH TÁCH PHỤ ĐỀ")
+        lbl_opts_title.setObjectName("MicroHeader")
+        opts_hdr.addWidget(lbl_opts_ic)
+        opts_hdr.addWidget(lbl_opts_title)
+        opts_hdr.addStretch(1)
+        opts_outer.addLayout(opts_hdr)
+
+        opts_grid = QGridLayout()
+        opts_grid.setContentsMargins(0, 0, 0, 0)
+        opts_grid.setHorizontalSpacing(10)
+        opts_grid.setVerticalSpacing(8)
+        opts_grid.setColumnStretch(1, 1)
+        opts_grid.setColumnStretch(3, 1)
+
+        lbl_lang = QLabel("Ngôn ngữ & OCR")
+        lbl_lang.setObjectName("MutedLabel")
         self.combo_lang = QComboBox()
         for code, label in LANGUAGE_CHOICES.items():
             self.combo_lang.addItem(label, code)
+        opts_grid.addWidget(lbl_lang, 0, 0)
         opts_grid.addWidget(self.combo_lang, 0, 1, 1, 3)
 
-        opts_grid.addWidget(QLabel("Tốc độ lấy mẫu (FPS):"), 1, 0)
+        lbl_fps_opt = QLabel("Lấy mẫu (FPS)")
+        lbl_fps_opt.setObjectName("MutedLabel")
         self.spin_sample_fps = QSpinBox()
         self.spin_sample_fps.setRange(2, 30)
         self.spin_sample_fps.setValue(8)
         self.spin_sample_fps.setToolTip("8 FPS cho độ chính xác ~120ms và tốc độ quét rất nhanh.")
+        opts_grid.addWidget(lbl_fps_opt, 1, 0)
         opts_grid.addWidget(self.spin_sample_fps, 1, 1)
 
-        opts_grid.addWidget(QLabel("Ngưỡng tự tin OCR:"), 1, 2)
+        lbl_conf_opt = QLabel("Ngưỡng tự tin")
+        lbl_conf_opt.setObjectName("MutedLabel")
         self.spin_conf = QDoubleSpinBox()
         self.spin_conf.setRange(0.10, 0.95)
         self.spin_conf.setSingleStep(0.05)
         self.spin_conf.setValue(0.45)
+        opts_grid.addWidget(lbl_conf_opt, 1, 2)
         opts_grid.addWidget(self.spin_conf, 1, 3)
 
-        self.chk_use_gpu = QCheckBox("⚡ Tăng tốc GPU (DirectML)")
+        opts_outer.addLayout(opts_grid)
+
+        divider = QFrame()
+        divider.setObjectName("Divider")
+        opts_outer.addWidget(divider)
+
+        checks_grid = QGridLayout()
+        checks_grid.setContentsMargins(0, 0, 0, 0)
+        checks_grid.setHorizontalSpacing(12)
+        checks_grid.setVerticalSpacing(6)
+
+        self.chk_use_gpu = QCheckBox("Tăng tốc GPU (DirectML)")
         self.chk_use_gpu.setChecked(True)
 
-        self.chk_kmeans = QCheckBox("🎨 Lọc nền K-Means (Video nền rối)")
+        self.chk_kmeans = QCheckBox("Lọc nền K-Means (Nền rối)")
         self.chk_kmeans.setChecked(False)
         self.chk_kmeans.setToolTip(
             "Dùng thuật toán phân cụm màu K-Means bóc nền phức tạp trước khi đọc chữ."
         )
 
-        self.chk_save_imgs = QCheckBox("🖼️ Lưu kèm ảnh cắt phụ đề")
+        self.chk_save_imgs = QCheckBox("Lưu kèm ảnh cắt phụ đề")
         self.chk_save_imgs.setChecked(False)
 
-        opts_grid.addWidget(self.chk_use_gpu, 2, 0, 1, 2)
-        opts_grid.addWidget(self.chk_kmeans, 2, 2, 1, 2)
-        opts_grid.addWidget(self.chk_save_imgs, 3, 0, 1, 2)
+        checks_grid.addWidget(self.chk_use_gpu, 0, 0)
+        checks_grid.addWidget(self.chk_kmeans, 0, 1)
+        checks_grid.addWidget(self.chk_save_imgs, 1, 0)
+        opts_outer.addLayout(checks_grid)
 
         left_layout.addWidget(opts_frame)
 
-        # Action Buttons Row
+        # Primary Scan Action Row
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
 
-        self.btn_start = QPushButton("🚀 Bắt đầu tách Hardsub")
+        self.btn_start = QPushButton(" Bắt đầu tách Hardsub")
         self.btn_start.setObjectName("StartBtn")
+        self.btn_start.setIcon(get_icon("scan_start", "#FFFFFF", 17))
+        self.btn_start.setIconSize(QSize(17, 17))
+        self.btn_start.setMinimumHeight(40)
         self.btn_start.setEnabled(False)
         self.btn_start.clicked.connect(self.on_start_scan)
 
-        self.btn_stop = QPushButton("⏹ Dừng lại")
+        self.btn_stop = QPushButton(" Dừng lại")
         self.btn_stop.setObjectName("DangerBtn")
+        self.btn_stop.setIcon(get_icon("stop", "#FFFFFF", 13))
+        self.btn_stop.setIconSize(QSize(13, 13))
+        self.btn_stop.setMinimumHeight(40)
         self.btn_stop.setEnabled(False)
         self.btn_stop.clicked.connect(self.on_stop_scan)
 
@@ -303,34 +418,49 @@ class MainWindow(QMainWindow):
         action_row.addWidget(self.btn_stop)
         left_layout.addLayout(action_row)
 
-        # --- Right Pane (Subtitle Table & Editor) ---
+        # --- Right Pane (Subtitle Studio & Live QC) ---
         right_card = QFrame()
         right_card.setObjectName("Card")
         right_layout = QVBoxLayout(right_card)
         right_layout.setContentsMargins(12, 12, 12, 12)
-        right_layout.setSpacing(10)
+        right_layout.setSpacing(9)
 
+        # Header Row 1: Title + Count Pill + Search + Electric Indigo AI + Review
         table_header = QHBoxLayout()
-        table_header.setSpacing(6)
-        self.lbl_sub_count = QLabel("Danh sách phụ đề (0 dòng)")
-        self.lbl_sub_count.setObjectName("SectionTitle")
+        table_header.setSpacing(8)
+
+        lbl_table_title = QLabel("Danh sách phụ đề")
+        lbl_table_title.setObjectName("SectionTitle")
+
+        self.lbl_sub_count = QLabel("0 dòng")
+        self.lbl_sub_count.setObjectName("CountPill")
 
         self.txt_filter = QLineEdit()
-        self.txt_filter.setPlaceholderText("🔍 Tìm nhanh...")
-        self.txt_filter.setMaximumWidth(155)
+        self.txt_filter.setPlaceholderText("Tìm nhanh...")
+        self.txt_filter.setClearButtonEnabled(True)
+        self.txt_filter.addAction(
+            get_icon("search", "#71717A", 14),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self.txt_filter.setMaximumWidth(175)
         self.txt_filter.textChanged.connect(self._on_filter_changed)
 
-        self.btn_clean_subs = QPushButton("✨ Lọc rác && AI")
-        self.btn_clean_subs.setObjectName("PrimaryBtn")
+        self.btn_clean_subs = QPushButton(" Lọc rác && AI")
+        self.btn_clean_subs.setObjectName("AIBtn")
+        self.btn_clean_subs.setIcon(get_icon("sparkles", "#FFFFFF", 15))
+        self.btn_clean_subs.setIconSize(QSize(15, 15))
         self.btn_clean_subs.setEnabled(False)
         self.btn_clean_subs.setToolTip("Lọc dòng rác OCR, gộp câu trùng và chuẩn hóa bằng Hybrid AI Vision")
         self.btn_clean_subs.clicked.connect(self.on_open_cleaner_dialog)
 
-        self.btn_review_subs = QPushButton("🔍 Đối chiếu ảnh")
+        self.btn_review_subs = QPushButton(" Đối chiếu ảnh")
+        self.btn_review_subs.setIcon(get_icon("eye", "#E4E4E7", 15))
+        self.btn_review_subs.setIconSize(QSize(15, 15))
         self.btn_review_subs.setEnabled(False)
         self.btn_review_subs.setToolTip("Mở bảng đối chiếu song song ảnh gốc & phụ đề cho nhiều câu cùng lúc")
         self.btn_review_subs.clicked.connect(self.on_open_review_dialog)
 
+        table_header.addWidget(lbl_table_title)
         table_header.addWidget(self.lbl_sub_count)
         table_header.addStretch(1)
         table_header.addWidget(self.txt_filter)
@@ -338,21 +468,34 @@ class MainWindow(QMainWindow):
         table_header.addWidget(self.btn_review_subs)
         right_layout.addLayout(table_header)
 
+        # Header Row 2: Quiet Ghost Utility Actions
         table_actions = QHBoxLayout()
-        table_actions.setSpacing(6)
+        table_actions.setSpacing(4)
 
-        self.btn_undo = QPushButton("↩ Hoàn tác")
+        self.btn_undo = QPushButton(" Hoàn tác")
+        self.btn_undo.setObjectName("GhostBtn")
+        self.btn_undo.setIcon(get_icon("undo", "#A1A1AA", 14))
+        self.btn_undo.setIconSize(QSize(14, 14))
         self.btn_undo.setEnabled(False)
         self.btn_undo.setToolTip("Khôi phục danh sách phụ đề trước lần lọc/sửa/xóa gần nhất")
         self.btn_undo.clicked.connect(self.on_undo_table)
 
-        self.btn_add_row = QPushButton("+ Thêm")
+        self.btn_add_row = QPushButton(" Thêm dòng")
+        self.btn_add_row.setObjectName("GhostBtn")
+        self.btn_add_row.setIcon(get_icon("plus", "#A1A1AA", 14))
+        self.btn_add_row.setIconSize(QSize(14, 14))
         self.btn_add_row.clicked.connect(self._on_add_row)
 
-        self.btn_del_row = QPushButton("🗑 Xóa")
+        self.btn_del_row = QPushButton(" Xóa")
+        self.btn_del_row.setObjectName("GhostDangerBtn")
+        self.btn_del_row.setIcon(get_icon("trash", "#A1A1AA", 14))
+        self.btn_del_row.setIconSize(QSize(14, 14))
         self.btn_del_row.clicked.connect(self._on_delete_selected)
 
-        self.btn_clear_all = QPushButton("🧹 Xóa hết")
+        self.btn_clear_all = QPushButton(" Xóa hết")
+        self.btn_clear_all.setObjectName("GhostDangerBtn")
+        self.btn_clear_all.setIcon(get_icon("clear_all", "#A1A1AA", 14))
+        self.btn_clear_all.setIconSize(QSize(14, 14))
         self.btn_clear_all.clicked.connect(self._on_clear_all)
 
         table_actions.addWidget(self.btn_undo)
@@ -377,31 +520,65 @@ class MainWindow(QMainWindow):
         splitter.addWidget(left_card)
         splitter.addWidget(right_card)
         splitter.setStretchFactor(0, 11)
-        splitter.setStretchFactor(1, 10)
+        splitter.setStretchFactor(1, 11)
         root_layout.addWidget(splitter, 1)
 
-        # 3. Bottom Progress & Status Footer
+        # 3. Bottom Studio Footer Bar
         footer = QFrame()
+        footer.setObjectName("FooterBar")
         footer_layout = QHBoxLayout(footer)
-        footer_layout.setContentsMargins(16, 6, 16, 10)
+        footer_layout.setContentsMargins(16, 8, 16, 8)
         footer_layout.setSpacing(12)
 
         self.lbl_status = QLabel("Sẵn sàng — Hãy mở một video để bắt đầu.")
         self.lbl_status.setObjectName("MutedLabel")
 
+        self.lbl_fps = QLabel("-- FPS")
+        self.lbl_fps.setObjectName("MonoTimeLabel")
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 1000)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat("0.0%")
-        self.progress_bar.setFixedWidth(260)
-
-        self.lbl_fps = QLabel("Tốc độ: -- FPS")
-        self.lbl_fps.setObjectName("MutedLabel")
+        self.progress_bar.setFixedWidth(240)
 
         footer_layout.addWidget(self.lbl_status, 1)
         footer_layout.addWidget(self.lbl_fps)
         footer_layout.addWidget(self.progress_bar)
         root_layout.addWidget(footer)
+
+        # Consistent pointing-hand cursor across clickable interactive controls
+        for w in (
+            self.btn_open_video,
+            self.btn_import_srt,
+            self.btn_export_srt,
+            self.btn_play,
+            self.slider_timeline,
+            self.btn_set_start,
+            self.btn_set_end,
+            self.btn_reset_trim,
+            self.combo_lang,
+            self.chk_use_gpu,
+            self.chk_kmeans,
+            self.chk_save_imgs,
+            self.btn_start,
+            self.btn_stop,
+            self.btn_clean_subs,
+            self.btn_review_subs,
+            self.btn_undo,
+            self.btn_add_row,
+            self.btn_del_row,
+            self.btn_clear_all,
+        ):
+            w.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _set_device_badge(self, raw_label: str) -> None:
+        clean = _clean_device_label(raw_label)
+        self.lbl_device_badge.setText(clean)
+        is_gpu = "gpu" in clean.lower() or "directml" in clean.lower() or "cuda" in clean.lower()
+        icon_name = "bolt" if is_gpu else "cpu"
+        icon_color = "#38BDF8" if is_gpu else "#A1A1AA"
+        self._lbl_device_icon.setPixmap(render_svg_pixmap(icon_name, icon_color, 13, stroke_width=2.1))
 
     # ------------------------------------------------------------------
     # Video Loading & Preview Playback
@@ -452,10 +629,11 @@ class MainWindow(QMainWindow):
         ):
             w.setEnabled(True)
 
-        name = Path(meta.path).name
+        short_name = _elide_middle(Path(meta.path).name, max_chars=38)
         self.lbl_video_info.setText(
-            f"📄 {name}  |  {meta.width}×{meta.height}  |  {meta.fps:.2f} FPS  |  {ms_to_display_time(meta.duration_ms)}"
+            f"{short_name}  •  {meta.width}×{meta.height}  •  {meta.fps:.2f} FPS  •  {ms_to_display_time(meta.duration_ms)}"
         )
+        self.lbl_video_info.setToolTip(meta.path)
         self.lbl_status.setText("Đã tải video. Kéo khung màu xanh bao quanh vùng phụ đề rồi bấm 'Bắt đầu tách Hardsub'.")
 
         # Jump slightly into the video (or 0ms) to render initial preview
@@ -492,13 +670,13 @@ class MainWindow(QMainWindow):
                 return
             if self._current_ms >= self._video_meta.duration_ms - 80:
                 self.seek_to_ms(0)
-            self.btn_play.setText("⏸")
+            self.btn_play.setIcon(get_icon("pause", "#38BDF8", 14))
             self._play_timer.start()
 
     def _stop_preview_playback(self) -> None:
         if self._play_timer.isActive():
             self._play_timer.stop()
-        self.btn_play.setText("▶")
+        self.btn_play.setIcon(get_icon("play", "#F4F4F5", 14))
 
     def _on_play_tick(self) -> None:
         if self._preview_cap is None or self._video_meta is None:
@@ -602,7 +780,7 @@ class MainWindow(QMainWindow):
 
         self._worker = ExtractionWorker(self._video_meta.path, cfg, self)
         self._worker.statusChanged.connect(self.lbl_status.setText)
-        self._worker.deviceDetected.connect(self.lbl_device_badge.setText)
+        self._worker.deviceDetected.connect(self._set_device_badge)
         self._worker.progressUpdated.connect(self._on_worker_progress)
         self._worker.entryAdded.connect(self._on_worker_entry_added)
         self._worker.entryUpdated.connect(self._on_worker_entry_updated)
@@ -619,7 +797,7 @@ class MainWindow(QMainWindow):
     def _on_worker_progress(self, pct: float, fps: float) -> None:
         self.progress_bar.setValue(int(round(pct * 10.0)))
         self.progress_bar.setFormat(f"{pct:.1f}%")
-        self.lbl_fps.setText(f"Tốc độ: {fps:.0f} FPS")
+        self.lbl_fps.setText(f"{fps:.0f} FPS")
 
     def _on_worker_entry_added(self, entry: SubtitleEntry) -> None:
         self.sub_table.add_entry(entry, auto_scroll=True)
@@ -631,14 +809,14 @@ class MainWindow(QMainWindow):
         self._cleanup_worker()
         if cancelled:
             self.lbl_status.setText(
-                f"⏹ Đã dừng quét theo yêu cầu ({self.sub_table.rowCount()} dòng thu được sau {elapsed:.1f}s)."
+                f"Đã dừng quét theo yêu cầu ({self.sub_table.rowCount()} dòng thu được sau {elapsed:.1f}s)."
             )
         else:
             self.progress_bar.setValue(1000)
             self.progress_bar.setFormat("100.0%")
             self.lbl_status.setText(
-                f"✅ Hoàn tất! Tách được {total_count} dòng phụ đề trong {elapsed:.1f} giây. "
-                f"Chọn từng dòng để đối chiếu ảnh bên dưới hoặc bấm '✨ Lọc rác & AI'."
+                f"Hoàn tất — tách được {total_count} dòng phụ đề trong {elapsed:.1f}s. "
+                f"Chọn từng dòng để đối chiếu ảnh bên dưới hoặc bấm 'Lọc rác & AI'."
             )
         if self.sub_table.rowCount() > 0:
             self.sub_table.selectRow(0)
@@ -646,7 +824,7 @@ class MainWindow(QMainWindow):
 
     def _on_worker_failed(self, err_msg: str) -> None:
         self._cleanup_worker()
-        self.lbl_status.setText("❌ Có lỗi xảy ra trong quá trình quét.")
+        self.lbl_status.setText("Có lỗi xảy ra trong quá trình quét.")
         QMessageBox.critical(self, "Lỗi xử lý OCR / Video", err_msg)
 
     def _cleanup_worker(self) -> None:
@@ -662,7 +840,7 @@ class MainWindow(QMainWindow):
     # Table Actions & SRT Import/Export
     # ------------------------------------------------------------------
     def _on_table_count_changed(self, count: int) -> None:
-        self.lbl_sub_count.setText(f"Danh sách phụ đề ({count} dòng)")
+        self.lbl_sub_count.setText(f"{count} dòng")
         self.btn_export_srt.setEnabled(count > 0)
         self.btn_clean_subs.setEnabled(count > 0)
         self.btn_review_subs.setEnabled(count > 0)
@@ -716,8 +894,8 @@ class MainWindow(QMainWindow):
             updated = dlg.reviewed_entries
             self.sub_table.replace_entries(updated)
             self.lbl_status.setText(
-                f"🔍 Đã lưu kết quả đối chiếu ảnh: còn {len(updated)} dòng. "
-                f"Có thể bấm '↩ Hoàn tác' nếu muốn quay lại."
+                f"Đã lưu kết quả đối chiếu ảnh: còn {len(updated)} dòng. "
+                f"Bấm 'Hoàn tác' nếu muốn quay lại bản trước."
             )
 
     def _push_undo_snapshot(self) -> None:
@@ -735,7 +913,7 @@ class MainWindow(QMainWindow):
         prev_entries = self._undo_stack.pop()
         self.sub_table.replace_entries(prev_entries)
         self.btn_undo.setEnabled(len(self._undo_stack) > 0)
-        self.lbl_status.setText(f"↩ Đã hoàn tác — khôi phục lại {len(prev_entries)} dòng phụ đề.")
+        self.lbl_status.setText(f"Đã hoàn tác — khôi phục lại {len(prev_entries)} dòng phụ đề.")
 
     def on_open_cleaner_dialog(self) -> None:
         entries = self.sub_table.get_entries()
@@ -756,9 +934,9 @@ class MainWindow(QMainWindow):
             rep = dlg.last_report
             self.sub_table.replace_entries(rep.entries)
             self.lbl_status.setText(
-                f"✨ Đã lọc sạch xong: còn {len(rep.entries)} dòng "
+                f"Đã lọc sạch xong: còn {len(rep.entries)} dòng "
                 f"(xóa {rep.removed_count}, gộp {rep.merged_count}, sửa {rep.edited_count}). "
-                f"Có thể bấm '↩ Hoàn tác' nếu muốn quay lại."
+                f"Bấm 'Hoàn tác' nếu muốn quay lại."
             )
 
     def _on_filter_changed(self, text: str) -> None:
@@ -799,7 +977,7 @@ class MainWindow(QMainWindow):
             self.sub_table.clear_entries()
             for item in entries:
                 self.sub_table.add_entry(item, auto_scroll=False)
-            self.lbl_status.setText(f"📥 Đã nhập {len(entries)} dòng từ {Path(path).name}")
+            self.lbl_status.setText(f"Đã nhập {len(entries)} dòng từ {Path(path).name}")
         except Exception as exc:
             QMessageBox.critical(self, "Lỗi đọc file .SRT", str(exc))
 
@@ -826,7 +1004,7 @@ class MainWindow(QMainWindow):
         try:
             out = export_srt(entries, save_path)
             self._last_export_dir = str(out.parent)
-            self.lbl_status.setText(f"💾 Đã lưu thành công {len(entries)} dòng vào: {out}")
+            self.lbl_status.setText(f"Đã lưu thành công {len(entries)} dòng vào: {out}")
             ans = QMessageBox.question(
                 self,
                 "Xuất .SRT thành công",
@@ -846,4 +1024,3 @@ class MainWindow(QMainWindow):
             self._preview_cap.release()
             self._preview_cap = None
         event.accept()
-

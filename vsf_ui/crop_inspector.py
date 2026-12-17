@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QKeyEvent, QPixmap, QResizeEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from vsf_core.models import SubtitleEntry, ms_to_display_time
+from vsf_ui.icons import get_icon, render_svg_pixmap
 
 
 class _QuickSubtitleEdit(QPlainTextEdit):
@@ -42,63 +43,82 @@ class CropInspectorWidget(QFrame):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setObjectName("Card")
+        self.setObjectName("SubCard")
         self._current_row: int = -1
         self._total_rows: int = 0
         self._raw_pixmap: QPixmap | None = None
         self._blocking_edit: bool = False
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 8, 10, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
 
-        # Header row: metadata + prev/next/delete controls
+        # Header row: crisp vector eye icon + metadata + prev/next/delete icon buttons
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
 
-        self.lbl_meta = QLabel("🔍 Đối chiếu ảnh gốc — Chọn một dòng phụ đề ở bảng trên để kiểm tra")
+        lbl_icon = QLabel()
+        lbl_icon.setPixmap(render_svg_pixmap("eye", "#818CF8", 15, stroke_width=2.0))
+        lbl_icon.setFixedSize(16, 16)
+
+        self.lbl_meta = QLabel("Đối chiếu ảnh gốc — Chọn một dòng phụ đề ở bảng trên")
         self.lbl_meta.setObjectName("MutedLabel")
 
-        self.btn_prev = QPushButton("◀ Trước")
-        self.btn_prev.setFixedHeight(26)
+        self.btn_prev = QPushButton()
+        self.btn_prev.setObjectName("IconBtn")
+        self.btn_prev.setIcon(get_icon("chevron_left", "#E4E4E7", 15))
+        self.btn_prev.setIconSize(QSize(15, 15))
+        self.btn_prev.setFixedSize(32, 32)
+        self.btn_prev.setToolTip("Câu trước")
+        self.btn_prev.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_prev.setEnabled(False)
         self.btn_prev.clicked.connect(lambda: self.navigateRequested.emit(-1))
 
-        self.btn_next = QPushButton("Tiếp ▶")
-        self.btn_next.setFixedHeight(26)
+        self.btn_next = QPushButton()
+        self.btn_next.setObjectName("IconBtn")
+        self.btn_next.setIcon(get_icon("chevron_right", "#E4E4E7", 15))
+        self.btn_next.setIconSize(QSize(15, 15))
+        self.btn_next.setFixedSize(32, 32)
+        self.btn_next.setToolTip("Câu tiếp theo")
+        self.btn_next.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_next.setEnabled(False)
         self.btn_next.clicked.connect(lambda: self.navigateRequested.emit(1))
 
-        self.btn_del = QPushButton("🗑")
-        self.btn_del.setFixedSize(34, 28)
-        self.btn_del.setStyleSheet("padding: 0px; font-size: 13px;")
+        self.btn_del = QPushButton()
+        self.btn_del.setObjectName("IconDangerBtn")
+        self.btn_del.setIcon(get_icon("trash", "#FCA5A5", 15))
+        self.btn_del.setIconSize(QSize(15, 15))
+        self.btn_del.setFixedSize(32, 32)
         self.btn_del.setToolTip("Xóa dòng phụ đề đang đối chiếu")
+        self.btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_del.setEnabled(False)
         self.btn_del.clicked.connect(self._on_delete_clicked)
 
+        hdr.addWidget(lbl_icon)
         hdr.addWidget(self.lbl_meta, 1)
         hdr.addWidget(self.btn_prev)
         hdr.addWidget(self.btn_next)
         hdr.addWidget(self.btn_del)
         root.addLayout(hdr)
 
-        # Original RGB crop preview strip
-        self.lbl_image = QLabel("Chưa chọn dòng nào")
+        # Original RGB crop preview strip (cinema dark frame)
+        self.lbl_image = QLabel("Chưa chọn dòng phụ đề")
         self.lbl_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lbl_image.setMinimumHeight(54)
-        self.lbl_image.setMaximumHeight(74)
+        self.lbl_image.setMinimumHeight(56)
+        self.lbl_image.setMaximumHeight(76)
         self.lbl_image.setStyleSheet(
-            "background-color: #0b0e14; border: 1px solid #252a3a; border-radius: 6px; color: #64748b;"
+            "background-color: #07080C; border: 1px solid #232634; border-radius: 7px; "
+            "color: #52525B; font-size: 12px;"
         )
         root.addWidget(self.lbl_image)
 
         # Quick text edit synced live with the subtitle table
         self.txt_edit = _QuickSubtitleEdit()
-        self.txt_edit.setFixedHeight(42)
+        self.txt_edit.setFixedHeight(44)
         self.txt_edit.setPlaceholderText(
-            "Sửa nhanh nội dung phụ đề khớp với ảnh trên (Enter: nhảy câu tiếp theo | Shift+Enter: xuống dòng)..."
+            "Sửa nhanh nội dung khớp với ảnh trên (Enter: câu tiếp  •  Shift+Enter: xuống dòng)"
         )
-        self.txt_edit.setStyleSheet("font-size: 14px; font-weight: 500; padding: 4px 8px;")
+        self.txt_edit.setStyleSheet("font-size: 14px; font-weight: 500; padding: 5px 10px;")
         self.txt_edit.setEnabled(False)
         self.txt_edit.textChanged.connect(self._on_text_changed)
         self.txt_edit.commitAndNext.connect(lambda: self.navigateRequested.emit(1))
@@ -108,9 +128,9 @@ class CropInspectorWidget(QFrame):
         self._current_row = -1
         self._total_rows = 0
         self._raw_pixmap = None
-        self.lbl_meta.setText("🔍 Đối chiếu ảnh gốc — Chọn một dòng phụ đề ở bảng trên để kiểm tra")
+        self.lbl_meta.setText("Đối chiếu ảnh gốc — Chọn một dòng phụ đề ở bảng trên")
         self.lbl_image.setPixmap(QPixmap())
-        self.lbl_image.setText("Chưa chọn dòng nào")
+        self.lbl_image.setText("Chưa chọn dòng phụ đề")
         self._blocking_edit = True
         self.txt_edit.setPlainText("")
         self._blocking_edit = False
@@ -127,9 +147,9 @@ class CropInspectorWidget(QFrame):
         self._total_rows = total_rows
 
         self.lbl_meta.setText(
-            f"🔍 Đối chiếu ảnh — Dòng #{row + 1}/{total_rows}  |  "
-            f"{ms_to_display_time(entry.start_ms)} ➔ {ms_to_display_time(entry.end_ms)}  |  "
-            f"Tự tin OCR: {entry.confidence:.0%}"
+            f"Đối chiếu ảnh  •  Dòng #{row + 1}/{total_rows}  •  "
+            f"{ms_to_display_time(entry.start_ms)} → {ms_to_display_time(entry.end_ms)}  •  "
+            f"OCR {entry.confidence:.0%}"
         )
 
         self.btn_prev.setEnabled(row > 0)
@@ -160,7 +180,7 @@ class CropInspectorWidget(QFrame):
         if self._raw_pixmap is None or self._raw_pixmap.isNull():
             return
         avail_w = max(120, self.lbl_image.width() - 8)
-        avail_h = max(44, self.lbl_image.height() - 6)
+        avail_h = max(46, self.lbl_image.height() - 6)
         scaled = self._raw_pixmap.scaled(
             avail_w,
             avail_h,
@@ -182,4 +202,3 @@ class CropInspectorWidget(QFrame):
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._render_scaled_pixmap()
-

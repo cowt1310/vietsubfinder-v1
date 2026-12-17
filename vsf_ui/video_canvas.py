@@ -9,6 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
+    QDragLeaveEvent,
     QDropEvent,
     QFont,
     QImage,
@@ -20,6 +21,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 from vsf_core.models import ROIBox
+from vsf_ui.icons import render_svg_pixmap
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".ts", ".m4v", ".wmv"}
 
@@ -44,6 +46,8 @@ class VideoCanvasWidget(QWidget):
         self._drag_mode: str | None = None
         self._drag_start_pos = QPointF()
         self._drag_start_roi = ROIBox()
+        self._drop_hover: bool = False
+        self._empty_icon_pix = render_svg_pixmap("upload_video", "#818CF8", 28, stroke_width=1.8)
 
     @property
     def roi(self) -> ROIBox:
@@ -140,25 +144,60 @@ class VideoCanvasWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        # Viewport background
-        bg_rect = QRectF(0, 0, self.width(), self.height())
-        painter.fillRect(bg_rect, QColor("#0a0c12"))
+        # True cinema OLED viewport background with subtle rounded frame
+        bg_rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(bg_rect, 10, 10)
+        painter.setClipPath(clip_path)
+        painter.fillRect(bg_rect, QColor("#050507"))
 
         vrect = self._compute_video_rect()
 
         if self._qimage is None or self._qimage.isNull():
-            pen = QPen(QColor("#2d364d"), 2, Qt.PenStyle.DashLine)
-            painter.setPen(pen)
-            painter.drawRoundedRect(vrect.adjusted(12, 12, -12, -12), 12, 12)
+            drop_rect = vrect.adjusted(10, 10, -10, -10)
+            fill_col = QColor(99, 102, 241, 22) if self._drop_hover else QColor("#0B0C11")
+            border_col = QColor("#6366F1") if self._drop_hover else QColor("#252838")
+            painter.setBrush(fill_col)
+            painter.setPen(QPen(border_col, 1.5, Qt.PenStyle.DashLine))
+            painter.drawRoundedRect(drop_rect, 12, 12)
 
-            painter.setPen(QColor("#94a3b8"))
-            font = QFont("Segoe UI", 13, QFont.Weight.DemiBold)
-            painter.setFont(font)
+            cx = drop_rect.center().x()
+            cy = drop_rect.center().y()
+
+            # Centered vector icon badge
+            badge_size = 54.0
+            badge_rect = QRectF(cx - badge_size / 2, cy - 52, badge_size, badge_size)
+            painter.setPen(QPen(QColor("#31354D") if not self._drop_hover else QColor("#6366F1"), 1.2))
+            painter.setBrush(QColor("#141624"))
+            painter.drawRoundedRect(badge_rect, 14, 14)
+
+            if not self._empty_icon_pix.isNull():
+                logical = self._empty_icon_pix.deviceIndependentSize()
+                painter.drawPixmap(
+                    int(badge_rect.center().x() - logical.width() / 2),
+                    int(badge_rect.center().y() - logical.height() / 2),
+                    self._empty_icon_pix,
+                )
+
+            # Title & helper copy (clean typography, zero emojis)
+            painter.setPen(QColor("#F4F4F5"))
+            painter.setFont(QFont("Segoe UI", 12, QFont.Weight.DemiBold))
+            title_rect = QRectF(drop_rect.left() + 16, cy + 12, drop_rect.width() - 32, 24)
+            painter.drawText(title_rect, Qt.AlignmentFlag.AlignCenter, "Kéo thả file Video vào đây")
+
+            painter.setPen(QColor("#71717A"))
+            painter.setFont(QFont("Segoe UI", 9, QFont.Weight.Normal))
+            sub_rect = QRectF(drop_rect.left() + 16, cy + 38, drop_rect.width() - 32, 22)
             painter.drawText(
-                vrect,
+                sub_rect,
                 Qt.AlignmentFlag.AlignCenter,
-                "🎬 Kéo thả file Video vào đây\nhoặc bấm nút 'Mở Video' ở góc trên",
+                "Hỗ trợ MP4, MKV, AVI, MOV, WebM  •  hoặc bấm Mở Video ở góc trên",
             )
+
+            painter.setClipping(False)
+            painter.setPen(QPen(QColor("#1E202B"), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRoundedRect(bg_rect, 10, 10)
             return
 
         # Draw video frame
@@ -171,33 +210,70 @@ class VideoCanvasWidget(QWidget):
         inner_path = QPainterPath()
         inner_path.addRect(srect)
         dim_path = outer_path.subtracted(inner_path)
-        painter.fillPath(dim_path, QColor(0, 0, 0, 125))
+        painter.fillPath(dim_path, QColor(5, 5, 8, 138))
 
-        # Glowing ROI border
-        painter.setPen(QPen(QColor("#38bdf8"), 2.0))
-        painter.setBrush(QColor(56, 189, 248, 22))
+        # Crisp NLE ROI rectangle
+        painter.setPen(QPen(QColor(56, 189, 248, 210), 1.4))
+        painter.setBrush(QColor(56, 189, 248, 14))
         painter.drawRect(srect)
 
-        # Grab handles
-        painter.setPen(QPen(QColor("#0f172a"), 1.5))
-        painter.setBrush(QColor("#38bdf8"))
-        r = self._HANDLE_RADIUS
-        for pt in self._handle_points(srect).values():
-            painter.drawEllipse(pt, r / 1.35, r / 1.35)
+        # DaVinci-style bold corner L-brackets
+        arm = min(14.0, srect.width() * 0.22, srect.height() * 0.35)
+        bracket_pen = QPen(QColor("#38BDF8"), 3.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        painter.setPen(bracket_pen)
+        l, t, r_x, b = srect.left(), srect.top(), srect.right(), srect.bottom()
+        # Top-left
+        painter.drawLine(QPointF(l, t), QPointF(l + arm, t))
+        painter.drawLine(QPointF(l, t), QPointF(l, t + arm))
+        # Top-right
+        painter.drawLine(QPointF(r_x, t), QPointF(r_x - arm, t))
+        painter.drawLine(QPointF(r_x, t), QPointF(r_x, t + arm))
+        # Bottom-left
+        painter.drawLine(QPointF(l, b), QPointF(l + arm, b))
+        painter.drawLine(QPointF(l, b), QPointF(l, b - arm))
+        # Bottom-right
+        painter.drawLine(QPointF(r_x, b), QPointF(r_x - arm, b))
+        painter.drawLine(QPointF(r_x, b), QPointF(r_x, b - arm))
 
-        # Floating ROI label pill
-        label_text = "Vùng dò phụ đề (Kéo khung để chỉnh)"
-        painter.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        # Sleek mid-edge grab pills (top, bottom, left, right)
+        pts = self._handle_points(srect)
+        painter.setPen(QPen(QColor("#09090B"), 1.2))
+        painter.setBrush(QColor("#E0F2FE"))
+        for key in ("t", "b"):
+            pt = pts[key]
+            painter.drawRoundedRect(QRectF(pt.x() - 9, pt.y() - 2.5, 18, 5), 2.5, 2.5)
+        for key in ("l", "r"):
+            pt = pts[key]
+            painter.drawRoundedRect(QRectF(pt.x() - 2.5, pt.y() - 9, 5, 18), 2.5, 2.5)
+
+        # Frosted dark floating ROI pill with live percentage readout
+        w_pct = max(1, round((self._roi.right - self._roi.left) * 100))
+        h_pct = max(1, round((self._roi.bottom - self._roi.top) * 100))
+        label_text = f"Vùng phụ đề ROI  •  {w_pct}% × {h_pct}%"
+        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
         fm = painter.fontMetrics()
-        tw = fm.horizontalAdvance(label_text) + 14
-        th = fm.height() + 6
-        pill_y = srect.top() - th - 4 if srect.top() - th - 4 >= vrect.top() else srect.top() + 4
+        tw = fm.horizontalAdvance(label_text) + 26
+        th = fm.height() + 8
+        pill_y = srect.top() - th - 6 if srect.top() - th - 6 >= vrect.top() else srect.top() + 6
         pill_rect = QRectF(srect.left(), pill_y, min(tw, vrect.width()), th)
+        painter.setPen(QPen(QColor(56, 189, 248, 120), 1.0))
+        painter.setBrush(QColor(9, 10, 14, 224))
+        painter.drawRoundedRect(pill_rect, 6, 6)
+
+        # Status dot inside pill
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(15, 23, 42, 210))
-        painter.drawRoundedRect(pill_rect, 4, 4)
-        painter.setPen(QColor("#38bdf8"))
-        painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, label_text)
+        painter.setBrush(QColor("#38BDF8"))
+        painter.drawEllipse(QPointF(pill_rect.left() + 10, pill_rect.center().y()), 3.0, 3.0)
+
+        painter.setPen(QColor("#E0F2FE"))
+        text_rect = pill_rect.adjusted(17, 0, -6, 0)
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label_text)
+
+        # Outer hairline viewport border
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor("#1E202B"), 1.0))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(bg_rect, 10, 10)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._qimage is not None:
@@ -255,11 +331,20 @@ class VideoCanvasWidget(QWidget):
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 if Path(url.toLocalFile()).suffix.lower() in VIDEO_EXTENSIONS:
+                    self._drop_hover = True
+                    self.update()
                     event.acceptProposedAction()
                     return
         event.ignore()
 
+    def dragLeaveEvent(self, _event: QDragLeaveEvent) -> None:  # noqa: N802
+        if self._drop_hover:
+            self._drop_hover = False
+            self.update()
+
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        self._drop_hover = False
+        self.update()
         for url in event.mimeData().urls():
             local = url.toLocalFile()
             if Path(local).suffix.lower() in VIDEO_EXTENSIONS:

@@ -6,8 +6,8 @@ import base64
 import html
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QPixmap
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 
 from vsf_core.models import ROIBox, SubtitleEntry, ms_to_display_time
 from vsf_core.vision_cleaner import extract_missing_crops_from_video, is_suspect_for_vision
+from vsf_ui.icons import get_icon, render_svg_pixmap
 
 
 def export_visual_qc_html(
@@ -36,7 +37,7 @@ def export_visual_qc_html(
     output_path: str | Path,
     title: str = "Báo cáo Đối chiếu Ảnh & Phụ đề",
 ) -> Path:
-    """Export a self-contained dark-mode HTML visual QC sheet with embedded JPEG crops."""
+    """Export a self-contained Cinema Carbon HTML visual QC sheet with embedded JPEG crops."""
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -54,7 +55,7 @@ def export_visual_qc_html(
         rows_html.append(
             f'<tr class="{suspect_cls.strip()}">'
             f'<td class="col-idx"><strong>#{idx}</strong><div class="ts">{ts}</div>'
-            f'<div class="conf">OCR: {entry.confidence:.0%}</div></td>'
+            f'<div class="conf">OCR {entry.confidence:.0%}</div></td>'
             f'<td class="col-img">{img_html}</td>'
             f'<td class="col-txt">{safe_text}</td>'
             f"</tr>"
@@ -66,25 +67,27 @@ def export_visual_qc_html(
 <meta charset="utf-8" />
 <title>{html.escape(title)}</title>
 <style>
-  body {{ background:#0f1117; color:#e2e8f0; font-family:"Segoe UI",system-ui,sans-serif; margin:20px; }}
-  h1 {{ font-size:20px; margin:0 0 6px; color:#f8fafc; }}
-  .meta {{ color:#94a3b8; font-size:13px; margin-bottom:16px; }}
-  table {{ width:100%; border-collapse:collapse; background:#161922; border-radius:8px; overflow:hidden; }}
-  th {{ background:#1b202e; color:#94a3b8; text-align:left; padding:10px 12px; font-size:13px; border-bottom:1px solid #2d3548; }}
-  td {{ padding:10px 12px; border-bottom:1px solid #202535; vertical-align:middle; }}
-  tr.suspect {{ background:#1d1b28; }}
-  .col-idx {{ width:145px; white-space:nowrap; font-size:13px; }}
-  .ts {{ color:#94a3b8; font-size:11px; margin-top:3px; }}
-  .conf {{ color:#38bdf8; font-size:11px; margin-top:2px; }}
-  .col-img {{ width:48%; text-align:center; background:#0b0e14; }}
-  .col-img img {{ max-width:100%; max-height:76px; border-radius:4px; display:block; margin:0 auto; }}
-  .col-txt {{ font-size:15px; line-height:1.45; color:#f8fafc; }}
-  .muted {{ color:#64748b; font-size:12px; }}
+  body {{ background:#09090B; color:#F4F4F5; font-family:"Segoe UI",system-ui,sans-serif; margin:24px; }}
+  .hdr {{ display:flex; align-items:center; gap:10px; margin-bottom:6px; }}
+  .badge {{ background:#1E1B4B; color:#A5B4FC; border:1px solid #3730A3; border-radius:6px; padding:2px 8px; font-size:11px; font-weight:700; letter-spacing:0.6px; }}
+  h1 {{ font-size:20px; margin:0; color:#FAFAFA; }}
+  .meta {{ color:#A1A1AA; font-size:13px; margin-bottom:18px; }}
+  table {{ width:100%; border-collapse:collapse; background:#111217; border:1px solid #1F212D; border-radius:10px; overflow:hidden; }}
+  th {{ background:#14161E; color:#A1A1AA; text-align:left; padding:10px 14px; font-size:12px; text-transform:uppercase; letter-spacing:0.4px; border-bottom:1px solid #252838; }}
+  td {{ padding:10px 14px; border-bottom:1px solid #1C1E2A; vertical-align:middle; }}
+  tr.suspect {{ background:#1B1825; }}
+  .col-idx {{ width:155px; white-space:nowrap; font-size:13px; font-family:"Cascadia Mono",Consolas,monospace; }}
+  .ts {{ color:#A1A1AA; font-size:11px; margin-top:3px; }}
+  .conf {{ color:#38BDF8; font-size:11px; margin-top:2px; }}
+  .col-img {{ width:48%; text-align:center; background:#07080C; }}
+  .col-img img {{ max-width:100%; max-height:76px; border-radius:5px; display:block; margin:0 auto; }}
+  .col-txt {{ font-size:15px; line-height:1.45; color:#F4F4F5; }}
+  .muted {{ color:#52525B; font-size:12px; }}
 </style>
 </head>
 <body>
-  <h1>🔍 {html.escape(title)}</h1>
-  <div class="meta">Tổng số phụ đề: <strong>{len(entries)}</strong> dòng (các dòng tô nền nhẹ là dòng nghi ngờ / độ tự tin thấp).</div>
+  <div class="hdr"><span class="badge">VISUAL QC</span><h1>{html.escape(title)}</h1></div>
+  <div class="meta">Tổng số phụ đề: <strong>{len(entries)}</strong> dòng (các dòng tô nền nhẹ là dòng nghi ngờ / độ tự tin OCR thấp).</div>
   <table>
     <thead><tr><th># / Thời gian</th><th>Ảnh màu gốc đã chụp</th><th>Phụ đề đã xuất</th></tr></thead>
     <tbody>
@@ -109,9 +112,9 @@ class _ReviewCellEdit(QPlainTextEdit):
         self.setPlainText(text)
         self.setFixedHeight(62)
         self.setStyleSheet(
-            "QPlainTextEdit { background:#181d2a; color:#f8fafc; border:1px solid #2e364c; "
-            "border-radius:6px; padding:6px 8px; font-size:14px; }"
-            "QPlainTextEdit:focus { border:1px solid #38bdf8; background:#1d2333; }"
+            "QPlainTextEdit { background:#15171F; color:#F4F4F5; border:1px solid #282B3A; "
+            "border-radius:7px; padding:6px 10px; font-size:14px; }"
+            "QPlainTextEdit:focus { border:1.5px solid #38BDF8; background:#191C26; }"
         )
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
@@ -136,8 +139,9 @@ class SubtitleReviewDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("🔍 Đối Chiếu Ảnh Gốc & Kiểm Tra Phụ Đề")
-        self.resize(1180, 780)
+        self.setWindowTitle("Đối Chiếu Ảnh Gốc & Kiểm Tra Phụ Đề")
+        self.resize(1220, 800)
+        self.setMinimumSize(980, 640)
         self.setModal(True)
 
         # Work on shallow copies so Cancel leaves original entries completely untouched
@@ -152,6 +156,9 @@ class SubtitleReviewDialog(QDialog):
         self._video_path = video_path
         self._roi = roi
         self._result_entries: list[SubtitleEntry] | None = None
+
+        self._mono_font = QFont("Cascadia Mono", 9)
+        self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
 
         # Auto-extract missing crops from open video (for imported .SRT workflow)
         if self._video_path and self._roi is not None:
@@ -177,28 +184,40 @@ class SubtitleReviewDialog(QDialog):
         top_card = QFrame()
         top_card.setObjectName("Card")
         top_layout = QHBoxLayout(top_card)
-        top_layout.setContentsMargins(12, 10, 12, 10)
+        top_layout.setContentsMargins(14, 10, 14, 10)
         top_layout.setSpacing(10)
+
+        lbl_ic = QLabel()
+        lbl_ic.setPixmap(render_svg_pixmap("eye", "#818CF8", 16, stroke_width=2.0))
+        lbl_ic.setFixedSize(18, 18)
 
         self.lbl_summary = QLabel("")
         self.lbl_summary.setObjectName("SectionTitle")
 
         self.combo_filter = QComboBox()
-        self.combo_filter.addItem("📋 Tất cả các dòng", "all")
-        self.combo_filter.addItem("⚠️ Chỉ câu nghi ngờ / mờ / dính chữ", "suspect")
-        self.combo_filter.addItem("✏️ Chỉ dòng đã sửa / đánh dấu xóa", "modified")
-        self.combo_filter.setMinimumWidth(240)
+        self.combo_filter.addItem("Tất cả các dòng", "all")
+        self.combo_filter.addItem("Chỉ câu nghi ngờ / mờ / dính chữ", "suspect")
+        self.combo_filter.addItem("Chỉ dòng đã sửa / đánh dấu xóa", "modified")
+        self.combo_filter.setMinimumWidth(245)
         self.combo_filter.currentIndexChanged.connect(self._apply_filters)
 
         self.txt_search = QLineEdit()
-        self.txt_search.setPlaceholderText("🔍 Tìm chữ...")
-        self.txt_search.setMaximumWidth(190)
+        self.txt_search.setPlaceholderText("Tìm chữ...")
+        self.txt_search.setClearButtonEnabled(True)
+        self.txt_search.addAction(
+            get_icon("search", "#71717A", 14),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self.txt_search.setMaximumWidth(200)
         self.txt_search.textChanged.connect(self._apply_filters)
 
-        self.btn_export_html = QPushButton("🌐 Xuất HTML đối chiếu")
+        self.btn_export_html = QPushButton(" Xuất HTML đối chiếu")
+        self.btn_export_html.setIcon(get_icon("globe", "#38BDF8", 15))
+        self.btn_export_html.setIconSize(QSize(15, 15))
         self.btn_export_html.setToolTip("Xuất file .HTML chứa ảnh gốc song song từng câu phụ đề để mở bằng trình duyệt")
         self.btn_export_html.clicked.connect(self.on_export_html)
 
+        top_layout.addWidget(lbl_ic)
         top_layout.addWidget(self.lbl_summary, 1)
         top_layout.addWidget(self.combo_filter)
         top_layout.addWidget(self.txt_search)
@@ -208,40 +227,55 @@ class SubtitleReviewDialog(QDialog):
         # Main review table
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(
-            ["# / Thời gian", "Ảnh màu gốc đã chụp", "Nội dung phụ đề (Nhấp sửa — Enter nhảy câu tiếp)", "Xóa"]
+            ["# / Thời gian", "Ảnh màu gốc đã chụp", "Nội dung phụ đề (Sửa trực tiếp — Enter nhảy câu tiếp)", "Xóa"]
         )
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
 
         hdr = self.table.horizontalHeader()
+        hdr.setHighlightSections(False)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(0, 118)
-        self.table.setColumnWidth(1, 470)
+        self.table.setColumnWidth(0, 138)
+        self.table.setColumnWidth(1, 476)
         self.table.setColumnWidth(3, 58)
         root.addWidget(self.table, 1)
 
         # Bottom footer
         footer = QHBoxLayout()
         footer.setSpacing(10)
-        lbl_tip = QLabel("💡 Mẹo: Gõ sửa trực tiếp từng dòng đối chiếu với ảnh bên trái, nhấn Enter để nhảy xuống câu tiếp theo.")
+
+        lbl_tip_ic = QLabel()
+        lbl_tip_ic.setPixmap(render_svg_pixmap("info", "#71717A", 14, stroke_width=1.9))
+        lbl_tip_ic.setFixedSize(16, 16)
+
+        lbl_tip = QLabel("Gõ sửa trực tiếp từng dòng đối chiếu với ảnh bên trái, nhấn Enter để nhảy xuống câu tiếp theo.")
         lbl_tip.setObjectName("MutedLabel")
 
-        self.btn_cancel = QPushButton("Đóng (Hủy)")
+        self.btn_cancel = QPushButton("Đóng")
+        self.btn_cancel.setMinimumHeight(36)
         self.btn_cancel.clicked.connect(self.reject)
 
-        self.btn_save = QPushButton("✅ Lưu thay đổi vào bảng chính")
+        self.btn_save = QPushButton(" Lưu thay đổi vào bảng chính")
         self.btn_save.setObjectName("StartBtn")
+        self.btn_save.setIcon(get_icon("check", "#FFFFFF", 15, stroke_width=2.4))
+        self.btn_save.setIconSize(QSize(15, 15))
+        self.btn_save.setMinimumHeight(36)
         self.btn_save.clicked.connect(self._on_save)
 
+        footer.addWidget(lbl_tip_ic)
         footer.addWidget(lbl_tip, 1)
         footer.addWidget(self.btn_cancel)
         footer.addWidget(self.btn_save)
         root.addLayout(footer)
+
+        for w in (self.combo_filter, self.btn_export_html, self.btn_cancel, self.btn_save):
+            w.setCursor(Qt.CursorShape.PointingHandCursor)
 
     def _populate_rows(self) -> None:
         self.table.setRowCount(len(self._entries))
@@ -249,33 +283,36 @@ class SubtitleReviewDialog(QDialog):
         self._del_buttons.clear()
 
         for row_idx, entry in enumerate(self._entries):
-            self.table.setRowHeight(row_idx, 76)
+            self.table.setRowHeight(row_idx, 78)
 
-            # Column 0: Index + timestamp + OCR confidence
+            # Column 0: Index + timestamp + OCR confidence (monospace)
             ts_text = (
                 f"#{row_idx + 1}\n"
                 f"{ms_to_display_time(entry.start_ms)}\n"
-                f"➔ {ms_to_display_time(entry.end_ms)}"
+                f"→ {ms_to_display_time(entry.end_ms)}"
             )
             meta_item = QTableWidgetItem(ts_text)
             meta_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            meta_item.setFont(self._mono_font)
             if self._suspect_flags[row_idx]:
-                meta_item.setForeground(QColor("#fbbf24"))
-                meta_item.setToolTip(f"⚠️ Câu nghi ngờ — Độ tự tin OCR: {entry.confidence:.0%}")
+                meta_item.setForeground(QColor("#FBBF24"))
+                meta_item.setToolTip(f"Câu nghi ngờ — Độ tự tin OCR: {entry.confidence:.0%}")
             else:
-                meta_item.setForeground(QColor("#cbd5e1"))
+                meta_item.setForeground(QColor("#A1A1AA"))
                 meta_item.setToolTip(f"Độ tự tin OCR: {entry.confidence:.0%}")
             self.table.setItem(row_idx, 0, meta_item)
 
             # Column 1: Cropped original RGB subtitle image
             img_lbl = QLabel()
             img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            img_lbl.setStyleSheet("background-color: #0b0e14; border-radius: 4px; padding: 2px;")
+            img_lbl.setStyleSheet(
+                "background-color: #07080C; border: 1px solid #222636; border-radius: 6px; padding: 2px;"
+            )
             if entry.crop_jpeg:
                 pix = QPixmap()
                 if pix.loadFromData(entry.crop_jpeg, "JPG"):
                     scaled = pix.scaled(
-                        456,
+                        458,
                         66,
                         Qt.AspectRatioMode.KeepAspectRatio,
                         Qt.TransformationMode.SmoothTransformation,
@@ -285,7 +322,10 @@ class SubtitleReviewDialog(QDialog):
                     img_lbl.setText("Lỗi giải mã ảnh")
             else:
                 img_lbl.setText("Chưa có ảnh gốc")
-                img_lbl.setStyleSheet("background-color: #0b0e14; color: #64748b; border-radius: 4px;")
+                img_lbl.setStyleSheet(
+                    "background-color: #07080C; border: 1px solid #222636; "
+                    "color: #52525B; border-radius: 6px; font-size: 12px;"
+                )
             self.table.setCellWidget(row_idx, 1, img_lbl)
 
             # Column 2: Inline editable subtitle box
@@ -295,15 +335,20 @@ class SubtitleReviewDialog(QDialog):
             self._editors.append(editor)
             self.table.setCellWidget(row_idx, 2, editor)
 
-            # Column 3: Mark-for-delete toggle button
-            btn_del = QPushButton("🗑")
+            # Column 3: Mark-for-delete toggle icon button
+            btn_del = QPushButton()
+            btn_del.setObjectName("IconDangerBtn")
+            btn_del.setIcon(get_icon("trash", "#FCA5A5", 15))
+            btn_del.setIconSize(QSize(15, 15))
             btn_del.setCheckable(True)
-            btn_del.setFixedSize(36, 34)
+            btn_del.setFixedSize(34, 34)
+            btn_del.setCursor(Qt.CursorShape.PointingHandCursor)
             btn_del.setToolTip("Đánh dấu xóa / Khôi phục dòng này")
             btn_del.toggled.connect(lambda checked, r=row_idx: self._on_delete_toggled(r, checked))
             self._del_buttons.append(btn_del)
 
             btn_wrap = QWidget()
+            btn_wrap.setStyleSheet("background-color: transparent;")
             wrap_lay = QHBoxLayout(btn_wrap)
             wrap_lay.setContentsMargins(0, 0, 0, 0)
             wrap_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -315,11 +360,11 @@ class SubtitleReviewDialog(QDialog):
         cur_txt = editor.toPlainText().strip()
         is_edited = cur_txt != self._orig_texts[row_idx].strip()
         if not self._deleted_flags[row_idx]:
-            border = "#10b981" if is_edited else "#2e364c"
+            border = "#10B981" if is_edited else "#282B3A"
             editor.setStyleSheet(
-                f"QPlainTextEdit {{ background:#181d2a; color:#f8fafc; border:1px solid {border}; "
-                "border-radius:6px; padding:6px 8px; font-size:14px; }"
-                "QPlainTextEdit:focus { border:1px solid #38bdf8; background:#1d2333; }"
+                f"QPlainTextEdit {{ background:#15171F; color:#F4F4F5; border:1px solid {border}; "
+                "border-radius:7px; padding:6px 10px; font-size:14px; }"
+                "QPlainTextEdit:focus { border:1.5px solid #38BDF8; background:#191C26; }"
             )
         self._update_summary()
 
@@ -329,8 +374,8 @@ class SubtitleReviewDialog(QDialog):
         editor.setEnabled(not checked)
         if checked:
             editor.setStyleSheet(
-                "QPlainTextEdit { background:#1f161b; color:#64748b; border:1px solid #dc2626; "
-                "border-radius:6px; padding:6px 8px; font-size:14px; }"
+                "QPlainTextEdit { background:#201317; color:#71717A; border:1px solid #DC2626; "
+                "border-radius:7px; padding:6px 10px; font-size:14px; }"
             )
         else:
             self._on_row_text_changed(row_idx)
@@ -370,7 +415,7 @@ class SubtitleReviewDialog(QDialog):
         )
         deleted = sum(1 for d in self._deleted_flags if d)
         self.lbl_summary.setText(
-            f"📊 {total} dòng  |  📷 Ảnh: {with_img}  |  ⚠️ Nghi ngờ: {suspects}  |  ✏️ Sửa: {edited}  |  🗑 Xóa: {deleted}"
+            f"{total} dòng  •  Ảnh: {with_img}  •  Nghi ngờ: {suspects}  •  Sửa: {edited}  •  Xóa: {deleted}"
         )
 
     def _collect_current_entries(self) -> list[SubtitleEntry]:

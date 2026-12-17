@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import traceback
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QCloseEvent, QColor
+from PySide6.QtCore import QSize, Qt, QThread, Signal
+from PySide6.QtGui import QCloseEvent, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -44,6 +44,7 @@ from vsf_core.cleaner import (
 )
 from vsf_core.models import ROIBox, SubtitleEntry, ms_to_display_time
 from vsf_core.vision_cleaner import is_suspect_for_vision, proofread_subtitles_with_hybrid_vision
+from vsf_ui.icons import get_icon, render_svg_pixmap
 
 
 class FetchModelsWorker(QThread):
@@ -173,8 +174,9 @@ class SubtitleCleanerDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("✨ Lọc Rác & Chuẩn Hóa Phụ Đề (Offline + AI Vision)")
-        self.resize(1080, 760)
+        self.setWindowTitle("Lọc Rác & Chuẩn Hóa Phụ Đề — Offline + AI Vision")
+        self.resize(1120, 780)
+        self.setMinimumSize(940, 660)
         self.setModal(True)
 
         self._orig_entries = entries
@@ -186,6 +188,9 @@ class SubtitleCleanerDialog(QDialog):
         self._models_worker: FetchModelsWorker | None = None
         self._stored_keys_raw: str = ""
         self._keys_visible: bool = False
+
+        self._mono_font = QFont("Cascadia Mono", 9)
+        self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
 
         self._build_ui()
         self._load_saved_settings()
@@ -211,20 +216,31 @@ class SubtitleCleanerDialog(QDialog):
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(12)
 
-        # Top 2-column configuration panels (Offline | AI)
+        # Top 2-column configuration panels (Offline | AI Vision)
         top_row = QHBoxLayout()
         top_row.setSpacing(14)
 
-        # --- Card 1: Offline Smart Cleaner ---
+        # --- Card 1: Tier 1 Offline Smart Cleaner ---
         off_card = QFrame()
         off_card.setObjectName("Card")
         off_layout = QVBoxLayout(off_card)
-        off_layout.setContentsMargins(14, 12, 14, 12)
+        off_layout.setContentsMargins(16, 14, 16, 14)
         off_layout.setSpacing(10)
 
-        lbl_off = QLabel("🧹 Tầng 1: Lọc Rác Offline (Tức thì, không cần mạng)")
-        lbl_off.setObjectName("SectionTitle")
-        off_layout.addWidget(lbl_off)
+        off_hdr = QHBoxLayout()
+        off_hdr.setSpacing(8)
+        lbl_off_ic = QLabel()
+        lbl_off_ic.setPixmap(render_svg_pixmap("filter_clean", "#38BDF8", 15, stroke_width=2.0))
+        lbl_off_ic.setFixedSize(16, 16)
+        lbl_off = QLabel("TẦNG 1 — LỌC RÁC OFFLINE")
+        lbl_off.setObjectName("MicroHeader")
+        lbl_off_sub = QLabel("Tức thì, không cần mạng")
+        lbl_off_sub.setObjectName("MutedLabel")
+        off_hdr.addWidget(lbl_off_ic)
+        off_hdr.addWidget(lbl_off)
+        off_hdr.addStretch(1)
+        off_hdr.addWidget(lbl_off_sub)
+        off_layout.addLayout(off_hdr)
 
         self.chk_remove_gibberish = QCheckBox("Xóa dòng rác loạn ký tự / lỗi OCR nặng")
         self.chk_remove_gibberish.setChecked(True)
@@ -239,7 +255,7 @@ class SubtitleCleanerDialog(QDialog):
         self.spin_merge_gap.setSingleStep(100)
         self.spin_merge_gap.setValue(1500)
         self.spin_merge_gap.setSuffix(" ms")
-        self.spin_merge_gap.setFixedWidth(96)
+        self.spin_merge_gap.setFixedWidth(100)
         merge_row.addWidget(self.chk_merge_dups, 1)
         merge_row.addWidget(self.spin_merge_gap)
         off_layout.addLayout(merge_row)
@@ -248,7 +264,7 @@ class SubtitleCleanerDialog(QDialog):
         self.chk_strip_noise.setChecked(True)
         off_layout.addWidget(self.chk_strip_noise)
 
-        self.chk_remove_wm = QCheckBox("Xóa dòng chứa từ khóa Watermark (ngăn cách bởi dấu phẩy):")
+        self.chk_remove_wm = QCheckBox("Xóa dòng chứa từ khóa Watermark (cách nhau dấu phẩy):")
         self.chk_remove_wm.setChecked(True)
         off_layout.addWidget(self.chk_remove_wm)
 
@@ -258,72 +274,96 @@ class SubtitleCleanerDialog(QDialog):
 
         off_layout.addStretch(1)
 
-        self.btn_run_offline = QPushButton("⚡ Chạy Lọc Offline && Xem trước")
-        self.btn_run_offline.setObjectName("PrimaryBtn")
+        self.btn_run_offline = QPushButton(" Chạy Lọc Offline && Xem trước")
+        self.btn_run_offline.setIcon(get_icon("bolt", "#38BDF8", 15))
+        self.btn_run_offline.setIconSize(QSize(15, 15))
+        self.btn_run_offline.setMinimumHeight(38)
         self.btn_run_offline.clicked.connect(self.on_run_offline)
         off_layout.addWidget(self.btn_run_offline)
 
-        # --- Card 2: Optional AI Proofreader ---
+        # --- Card 2: Tier 2 Hybrid AI Vision Proofreader ---
         ai_card = QFrame()
         ai_card.setObjectName("Card")
         ai_layout = QVBoxLayout(ai_card)
-        ai_layout.setContentsMargins(14, 12, 14, 12)
-        ai_layout.setSpacing(8)
+        ai_layout.setContentsMargins(16, 14, 16, 14)
+        ai_layout.setSpacing(9)
 
-        lbl_ai = QLabel("🤖 Tầng 2: AI Vision & Chuẩn Hóa Tiếng Việt")
-        lbl_ai.setObjectName("SectionTitle")
-        ai_layout.addWidget(lbl_ai)
+        ai_hdr = QHBoxLayout()
+        ai_hdr.setSpacing(8)
+        lbl_ai_ic = QLabel()
+        lbl_ai_ic.setPixmap(render_svg_pixmap("sparkles", "#818CF8", 15, stroke_width=2.0))
+        lbl_ai_ic.setFixedSize(16, 16)
+        lbl_ai = QLabel("TẦNG 2 — AI VISION & CHUẨN HÓA TIẾNG VIỆT")
+        lbl_ai.setObjectName("MicroHeader")
+        ai_hdr.addWidget(lbl_ai_ic)
+        ai_hdr.addWidget(lbl_ai)
+        ai_hdr.addStretch(1)
+        ai_layout.addLayout(ai_hdr)
 
         ai_grid = QGridLayout()
         ai_grid.setHorizontalSpacing(10)
         ai_grid.setVerticalSpacing(8)
+        ai_grid.setColumnStretch(1, 1)
 
-        ai_grid.addWidget(QLabel("Nhà cung cấp:"), 0, 0)
+        lbl_prov = QLabel("Nhà cung cấp")
+        lbl_prov.setObjectName("MutedLabel")
         self.combo_provider = QComboBox()
         self.combo_provider.addItem("Google Gemini API (AI Studio)", "gemini")
         self.combo_provider.addItem("Ollama Local / OpenAI-Compatible", "openai_compatible")
         self.combo_provider.currentIndexChanged.connect(self._on_provider_changed)
+        ai_grid.addWidget(lbl_prov, 0, 0)
         ai_grid.addWidget(self.combo_provider, 0, 1, 1, 2)
 
-        self.lbl_base_url = QLabel("Endpoint URL:")
+        self.lbl_base_url = QLabel("Endpoint URL")
+        self.lbl_base_url.setObjectName("MutedLabel")
         self.txt_base_url = QLineEdit("http://localhost:11434/v1")
         self.txt_base_url.setPlaceholderText("http://localhost:11434/v1")
         ai_grid.addWidget(self.lbl_base_url, 1, 0)
         ai_grid.addWidget(self.txt_base_url, 1, 1, 1, 2)
 
-        ai_grid.addWidget(QLabel("Model AI:"), 2, 0)
+        lbl_model = QLabel("Model AI")
+        lbl_model.setObjectName("MutedLabel")
         self.combo_model = QComboBox()
         self.combo_model.setEditable(True)
         self.combo_model.setMinimumWidth(190)
         self.combo_model.setMaxVisibleItems(14)
         self.combo_model.setToolTip(
-            "Bấm mũi tên ▼ bên phải để chọn model thủ công từ danh sách, hoặc gõ trực tiếp tên model bất kỳ."
+            "Bấm mũi tên bên phải để chọn model thủ công từ danh sách, hoặc gõ trực tiếp tên model bất kỳ."
         )
         for m in DEFAULT_GEMINI_MODELS:
             self.combo_model.addItem(m)
         self.combo_model.setCurrentText(DEFAULT_GEMINI_MODELS[0])
-        self.btn_fetch_models = QPushButton("🔄 Tải model")
+
+        self.btn_fetch_models = QPushButton(" Tải model")
+        self.btn_fetch_models.setIcon(get_icon("refresh", "#A1A1AA", 14))
+        self.btn_fetch_models.setIconSize(QSize(14, 14))
         self.btn_fetch_models.setToolTip("Lấy danh sách model Pro/Flash trực tiếp từ API Key của bạn")
         self.btn_fetch_models.clicked.connect(self.on_fetch_models)
+        ai_grid.addWidget(lbl_model, 2, 0)
         ai_grid.addWidget(self.combo_model, 2, 1)
         ai_grid.addWidget(self.btn_fetch_models, 2, 2)
 
-        ai_grid.addWidget(QLabel("Chế độ AI:"), 3, 0)
+        lbl_mode = QLabel("Chế độ AI")
+        lbl_mode.setObjectName("MutedLabel")
         self.combo_ai_mode = QComboBox()
-        self.combo_ai_mode.addItem("👁 Hybrid Vision (Khuyên dùng — cứu câu mờ/lỗi từ ảnh gốc)", "hybrid")
-        self.combo_ai_mode.addItem("👁 AI Vision Toàn bộ (đọc ảnh gốc 100% câu)", "vision_all")
-        self.combo_ai_mode.addItem("📝 Chỉ AI Văn bản (nhanh, không gửi ảnh)", "text_only")
+        self.combo_ai_mode.addItem("Hybrid Vision — Cứu câu mờ/lỗi từ ảnh gốc (Khuyên dùng)", "hybrid")
+        self.combo_ai_mode.addItem("AI Vision Toàn bộ — Đọc ảnh gốc 100% câu", "vision_all")
+        self.combo_ai_mode.addItem("Chỉ AI Văn bản — Nhanh, không gửi ảnh", "text_only")
         self.combo_ai_mode.currentIndexChanged.connect(self._on_ai_mode_changed)
+        ai_grid.addWidget(lbl_mode, 3, 0)
         ai_grid.addWidget(self.combo_ai_mode, 3, 1, 1, 2)
 
         ai_layout.addLayout(ai_grid)
 
         key_header = QHBoxLayout()
         key_header.setSpacing(8)
-        self.lbl_keys_hint = QLabel("API Key (dán 1 hoặc nhiều key, mỗi dòng 1 key — tự xoay vòng):")
+        self.lbl_keys_hint = QLabel("API Key (mỗi dòng 1 key — tự động xoay vòng khi chạm quota)")
         self.lbl_keys_hint.setObjectName("MutedLabel")
-        self.btn_toggle_keys = QPushButton("👁 Hiện / Sửa Key")
-        self.btn_toggle_keys.setMinimumHeight(28)
+
+        self.btn_toggle_keys = QPushButton(" Hiện / Sửa Key")
+        self.btn_toggle_keys.setIcon(get_icon("eye", "#E4E4E7", 14))
+        self.btn_toggle_keys.setIconSize(QSize(14, 14))
+        self.btn_toggle_keys.setMinimumHeight(30)
         self.btn_toggle_keys.clicked.connect(self._on_toggle_keys_visibility)
         key_header.addWidget(self.lbl_keys_hint, 1)
         key_header.addWidget(self.btn_toggle_keys)
@@ -331,6 +371,10 @@ class SubtitleCleanerDialog(QDialog):
 
         self.txt_keys_masked = QLineEdit()
         self.txt_keys_masked.setReadOnly(True)
+        self.txt_keys_masked.addAction(
+            get_icon("key_lock", "#818CF8", 14),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
         self.txt_keys_masked.setPlaceholderText("Chưa có API Key — bấm 'Hiện / Sửa Key' để dán Key vào")
         ai_layout.addWidget(self.txt_keys_masked)
 
@@ -353,17 +397,27 @@ class SubtitleCleanerDialog(QDialog):
         ai_layout.addWidget(self.chk_polish_text)
 
         self.lbl_vision_info = QLabel("")
-        self.lbl_vision_info.setObjectName("MutedLabel")
         self.lbl_vision_info.setWordWrap(True)
+        self.lbl_vision_info.setStyleSheet(
+            "background-color: #101625; color: #93C5FD; border: 1px solid #1E2D4C; "
+            "border-radius: 7px; padding: 6px 10px; font-size: 12px;"
+        )
         ai_layout.addWidget(self.lbl_vision_info)
 
         ai_btn_row = QHBoxLayout()
         ai_btn_row.setSpacing(8)
-        self.btn_run_ai = QPushButton("🤖 Chạy AI Chuẩn Hóa")
-        self.btn_run_ai.setObjectName("StartBtn")
+        self.btn_run_ai = QPushButton(" Chạy AI Chuẩn Hóa")
+        self.btn_run_ai.setObjectName("AIBtn")
+        self.btn_run_ai.setIcon(get_icon("sparkles", "#FFFFFF", 15))
+        self.btn_run_ai.setIconSize(QSize(15, 15))
+        self.btn_run_ai.setMinimumHeight(38)
         self.btn_run_ai.clicked.connect(self.on_run_ai)
-        self.btn_stop_ai = QPushButton("⏹ Dừng")
+
+        self.btn_stop_ai = QPushButton(" Dừng")
         self.btn_stop_ai.setObjectName("DangerBtn")
+        self.btn_stop_ai.setIcon(get_icon("stop", "#FFFFFF", 13))
+        self.btn_stop_ai.setIconSize(QSize(13, 13))
+        self.btn_stop_ai.setMinimumHeight(38)
         self.btn_stop_ai.setEnabled(False)
         self.btn_stop_ai.clicked.connect(self.on_stop_ai)
         ai_btn_row.addWidget(self.btn_run_ai, 1)
@@ -378,7 +432,7 @@ class SubtitleCleanerDialog(QDialog):
         ai_layout.addWidget(self.ai_progress)
 
         top_row.addWidget(off_card, 10)
-        top_row.addWidget(ai_card, 11)
+        top_row.addWidget(ai_card, 12)
         root.addLayout(top_row)
 
         # --- Middle Card: Diff Preview Table ---
@@ -386,10 +440,10 @@ class SubtitleCleanerDialog(QDialog):
         preview_card.setObjectName("Card")
         preview_layout = QVBoxLayout(preview_card)
         preview_layout.setContentsMargins(14, 12, 14, 12)
-        preview_layout.setSpacing(8)
+        preview_layout.setSpacing(9)
 
         prev_hdr = QHBoxLayout()
-        self.lbl_summary = QLabel(f"📊 Tổng phụ đề hiện tại: {len(self._orig_entries)} dòng")
+        self.lbl_summary = QLabel(f"Tổng phụ đề hiện tại: {len(self._orig_entries)} dòng")
         self.lbl_summary.setObjectName("SectionTitle")
         self.chk_only_changed = QCheckBox("Chỉ hiện các dòng có thay đổi")
         self.chk_only_changed.setChecked(True)
@@ -398,26 +452,39 @@ class SubtitleCleanerDialog(QDialog):
         prev_hdr.addWidget(self.chk_only_changed)
         preview_layout.addLayout(prev_hdr)
 
+        # Styled Warning Banner container
+        self._warning_banner = QFrame()
+        self._warning_banner.setObjectName("WarningBanner")
+        warn_lay = QHBoxLayout(self._warning_banner)
+        warn_lay.setContentsMargins(10, 8, 10, 8)
+        warn_lay.setSpacing(8)
+        lbl_warn_ic = QLabel()
+        lbl_warn_ic.setPixmap(render_svg_pixmap("alert", "#FBBF24", 16, stroke_width=2.0))
+        lbl_warn_ic.setFixedSize(18, 18)
         self.lbl_warning = QLabel("")
-        self.lbl_warning.setStyleSheet("color: #fbbf24; font-size: 12px;")
+        self.lbl_warning.setStyleSheet("color: #FDE68A; font-size: 12px;")
         self.lbl_warning.setWordWrap(True)
-        self.lbl_warning.setVisible(False)
-        preview_layout.addWidget(self.lbl_warning)
+        warn_lay.addWidget(lbl_warn_ic, 0, Qt.AlignmentFlag.AlignTop)
+        warn_lay.addWidget(self.lbl_warning, 1)
+        self._warning_banner.setVisible(False)
+        preview_layout.addWidget(self._warning_banner)
 
         self.preview_table = QTableWidget(0, 4)
         self.preview_table.setHorizontalHeaderLabels(["Thời gian", "Trạng thái", "Trước khi lọc", "Sau khi lọc"])
         self.preview_table.verticalHeader().setVisible(False)
         self.preview_table.setAlternatingRowColors(True)
+        self.preview_table.setShowGrid(False)
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preview_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
 
         hdr = self.preview_table.horizontalHeader()
+        hdr.setHighlightSections(False)
         hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.preview_table.setColumnWidth(0, 102)
-        self.preview_table.setColumnWidth(1, 130)
+        self.preview_table.setColumnWidth(0, 122)
+        self.preview_table.setColumnWidth(1, 168)
         preview_layout.addWidget(self.preview_table, 1)
 
         root.addWidget(preview_card, 1)
@@ -425,21 +492,53 @@ class SubtitleCleanerDialog(QDialog):
         # --- Bottom Footer Row ---
         footer = QHBoxLayout()
         footer.setSpacing(10)
-        lbl_privacy = QLabel("🔐 API Key được lưu riêng tại %APPDATA%\\VideoSubFinderModern (không bao giờ lưu vào thư mục Git).")
+
+        lbl_lock_ic = QLabel()
+        lbl_lock_ic.setPixmap(render_svg_pixmap("key_lock", "#71717A", 14, stroke_width=1.9))
+        lbl_lock_ic.setFixedSize(16, 16)
+
+        lbl_privacy = QLabel(
+            "API Key được lưu riêng tại %APPDATA%\\VideoSubFinderModern (không bao giờ lưu vào thư mục Git)."
+        )
         lbl_privacy.setObjectName("MutedLabel")
 
-        self.btn_apply = QPushButton("✅ Áp dụng vào bảng chính")
+        self.btn_cancel = QPushButton("Đóng")
+        self.btn_cancel.setMinimumHeight(36)
+        self.btn_cancel.clicked.connect(self.reject)
+
+        self.btn_apply = QPushButton(" Áp dụng vào bảng chính")
         self.btn_apply.setObjectName("StartBtn")
+        self.btn_apply.setIcon(get_icon("check", "#FFFFFF", 15, stroke_width=2.4))
+        self.btn_apply.setIconSize(QSize(15, 15))
+        self.btn_apply.setMinimumHeight(36)
         self.btn_apply.setEnabled(False)
         self.btn_apply.clicked.connect(self._on_apply)
 
-        self.btn_cancel = QPushButton("Đóng")
-        self.btn_cancel.clicked.connect(self.reject)
-
+        footer.addWidget(lbl_lock_ic)
         footer.addWidget(lbl_privacy, 1)
         footer.addWidget(self.btn_cancel)
         footer.addWidget(self.btn_apply)
         root.addLayout(footer)
+
+        for w in (
+            self.chk_remove_gibberish,
+            self.chk_merge_dups,
+            self.chk_strip_noise,
+            self.chk_remove_wm,
+            self.btn_run_offline,
+            self.combo_provider,
+            self.btn_fetch_models,
+            self.combo_ai_mode,
+            self.btn_toggle_keys,
+            self.chk_pre_offline,
+            self.chk_polish_text,
+            self.btn_run_ai,
+            self.btn_stop_ai,
+            self.chk_only_changed,
+            self.btn_cancel,
+            self.btn_apply,
+        ):
+            w.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._on_provider_changed()
         self._on_ai_mode_changed()
@@ -511,15 +610,19 @@ class SubtitleCleanerDialog(QDialog):
         else:
             previews = [f"{k[:6]}••••{k[-4:]}" if len(k) > 12 else "••••••••" for k in keys[:3]]
             extra = f" (+{len(keys) - 3})" if len(keys) > 3 else ""
-            self.txt_keys_masked.setText(f"🔒 Đã nạp {len(keys)} Key: {', '.join(previews)}{extra}")
+            self.txt_keys_masked.setText(f"Đã nạp {len(keys)} Key: {', '.join(previews)}{extra}")
 
     def _on_toggle_keys_visibility(self) -> None:
         self._keys_visible = not self._keys_visible
         self.txt_keys_edit.setVisible(self._keys_visible)
         self.txt_keys_masked.setVisible(not self._keys_visible)
-        self.btn_toggle_keys.setText("🙈 Ẩn Key" if self._keys_visible else "👁 Hiện / Sửa Key")
         if self._keys_visible:
+            self.btn_toggle_keys.setText(" Ẩn Key")
+            self.btn_toggle_keys.setIcon(get_icon("eye_off", "#E4E4E7", 14))
             self.txt_keys_edit.setFocus()
+        else:
+            self.btn_toggle_keys.setText(" Hiện / Sửa Key")
+            self.btn_toggle_keys.setIcon(get_icon("eye", "#E4E4E7", 14))
 
     def _on_provider_changed(self) -> None:
         is_gemini = self.combo_provider.currentData() == "gemini"
@@ -546,19 +649,19 @@ class SubtitleCleanerDialog(QDialog):
         if with_crops > 0:
             if mode == "hybrid":
                 self.lbl_vision_info.setText(
-                    f"📷 Đã có ảnh màu gốc trong RAM ({with_crops}/{total} dòng) — ước tính gửi {suspects} câu mờ/lỗi (~{est_sheets} tấm ảnh ghép)."
+                    f"Đã có ảnh màu gốc trong RAM ({with_crops}/{total} dòng) — ước tính gửi {suspects} câu mờ/lỗi (~{est_sheets} tấm ảnh ghép)."
                 )
             else:
                 self.lbl_vision_info.setText(
-                    f"📷 Đã có ảnh màu gốc trong RAM ({with_crops}/{total} dòng) — chế độ Toàn bộ sẽ gửi ~{all_sheets} tấm ảnh ghép."
+                    f"Đã có ảnh màu gốc trong RAM ({with_crops}/{total} dòng) — chế độ Toàn bộ sẽ gửi ~{all_sheets} tấm ảnh ghép."
                 )
         elif self._video_path:
             self.lbl_vision_info.setText(
-                f"🎞 File video đang mở: app sẽ tự cắt ảnh màu gốc trực tiếp từ video cho {suspects if mode == 'hybrid' else total} dòng cần Vision đọc lại."
+                f"File video đang mở: app sẽ tự cắt ảnh màu gốc trực tiếp từ video cho {suspects if mode == 'hybrid' else total} dòng cần Vision đọc lại."
             )
         else:
             self.lbl_vision_info.setText(
-                "ℹ️ Chưa có ảnh màu gốc (chưa mở video gốc) — khi chạy sẽ tự chuyển về AI Văn bản."
+                "Chưa có ảnh màu gốc (chưa mở video gốc) — khi chạy sẽ tự chuyển sang chế độ AI Văn bản."
             )
         self.lbl_vision_info.setVisible(True)
 
@@ -596,12 +699,12 @@ class SubtitleCleanerDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Thiếu API Key",
-                "Hãy bấm '👁 Hiện / Sửa Key' để dán ít nhất 1 Gemini API Key trước khi tải danh sách model.",
+                "Hãy bấm 'Hiện / Sửa Key' để dán ít nhất 1 Gemini API Key trước khi tải danh sách model.",
             )
             return
         self._persist_current_settings()
         self.btn_fetch_models.setEnabled(False)
-        self.btn_fetch_models.setText("⏳ Đang tải...")
+        self.btn_fetch_models.setText("Đang tải...")
         self._models_worker = FetchModelsWorker(cfg, self)
         self._models_worker.modelsFetched.connect(self._on_models_fetched)
         self._models_worker.fetchFailed.connect(self._on_models_fetch_failed)
@@ -609,7 +712,7 @@ class SubtitleCleanerDialog(QDialog):
 
     def _on_models_fetched(self, models: list[str]) -> None:
         self.btn_fetch_models.setEnabled(True)
-        self.btn_fetch_models.setText("🔄 Tải model")
+        self.btn_fetch_models.setText(" Tải model")
         if models:
             self.combo_model.clear()
             for m in models:
@@ -627,7 +730,7 @@ class SubtitleCleanerDialog(QDialog):
 
     def _on_models_fetch_failed(self, err: str) -> None:
         self.btn_fetch_models.setEnabled(True)
-        self.btn_fetch_models.setText("🔄 Tải model")
+        self.btn_fetch_models.setText(" Tải model")
         QMessageBox.warning(self, "Không tải được danh sách model", err)
 
     def on_run_ai(self) -> None:
@@ -638,7 +741,7 @@ class SubtitleCleanerDialog(QDialog):
             QMessageBox.warning(
                 self,
                 "Chưa có Gemini API Key",
-                "Hãy bấm '👁 Hiện / Sửa Key' để dán Gemini API Key (tạo miễn phí tại aistudio.google.com/apikey), "
+                "Hãy bấm 'Hiện / Sửa Key' để dán Gemini API Key (tạo miễn phí tại aistudio.google.com/apikey), "
                 "hoặc chọn 'Ollama Local' nếu bạn chạy model trên máy.",
             )
             return
@@ -693,17 +796,17 @@ class SubtitleCleanerDialog(QDialog):
 
         real_errors = [w for w in report.warnings if not w.startswith("ℹ️")]
         if real_errors and report.edited_count == 0 and report.removed_count == 0:
-            self.ai_progress.setFormat("⚠️ Lỗi khi gọi AI — xem cảnh báo bên dưới")
+            self.ai_progress.setFormat("Lỗi khi gọi AI — xem cảnh báo bên dưới")
         elif real_errors:
-            self.ai_progress.setFormat("⚠️ Hoàn tất nhưng có một số lô lỗi")
+            self.ai_progress.setFormat("Hoàn tất nhưng có một số lô lỗi")
         else:
             model_tag = f" ({report.used_model})" if report.used_model else ""
-            self.ai_progress.setFormat(f"✅ Hoàn tất AI chuẩn hóa{model_tag}!")
+            self.ai_progress.setFormat(f"Hoàn tất AI chuẩn hóa{model_tag}")
         self._apply_report_preview(report)
 
     def _on_ai_failed(self, err: str) -> None:
         self._reset_ai_buttons()
-        self.ai_progress.setFormat("❌ Lỗi gọi AI")
+        self.ai_progress.setFormat("Lỗi gọi AI")
         QMessageBox.critical(self, "Lỗi AI Chuẩn hóa", err)
 
     def _reset_ai_buttons(self) -> None:
@@ -722,14 +825,14 @@ class SubtitleCleanerDialog(QDialog):
         self._last_report = report
         self.btn_apply.setEnabled(True)
         self.lbl_summary.setText(
-            f"📊 Xem trước: {len(self._orig_entries)} ➔ {len(report.entries)} dòng   |   "
-            f"🗑 Xóa: {report.removed_count}   |   🔗 Gộp: {report.merged_count}   |   ✨ Sửa: {report.edited_count}"
+            f"Xem trước: {len(self._orig_entries)} → {len(report.entries)} dòng  •  "
+            f"Xóa: {report.removed_count}  •  Gộp: {report.merged_count}  •  Sửa: {report.edited_count}"
         )
         if report.warnings:
-            self.lbl_warning.setText("⚠️ " + " | ".join(report.warnings))
-            self.lbl_warning.setVisible(True)
+            self.lbl_warning.setText(" | ".join(report.warnings))
+            self._warning_banner.setVisible(True)
         else:
-            self.lbl_warning.setVisible(False)
+            self._warning_banner.setVisible(False)
         self._refresh_preview_table()
 
     def _refresh_preview_table(self) -> None:
@@ -743,23 +846,25 @@ class SubtitleCleanerDialog(QDialog):
         ]
 
         badge_map = {
-            "removed": ("🗑 Xóa", QColor("#f87171")),
-            "merged": ("🔗 Gộp", QColor("#fbbf24")),
-            "edited": ("✨ Sửa", QColor("#38bdf8")),
-            "keep": ("✓ Giữ", QColor("#94a3b8")),
+            "removed": ("Xóa", QColor("#F87171")),
+            "merged": ("Gộp", QColor("#FBBF24")),
+            "edited": ("Sửa", QColor("#38BDF8")),
+            "keep": ("Giữ", QColor("#71717A")),
         }
 
         for r_idx, ch in enumerate(rows_to_show):
             self.preview_table.insertRow(r_idx)
             ts_item = QTableWidgetItem(ms_to_display_time(ch.start_ms))
             ts_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            ts_item.setFont(self._mono_font)
+            ts_item.setForeground(QColor("#A1A1AA"))
 
             if ch.reason.startswith("👁") and ch.action == "edited":
-                label, color = ("👁 Vision sửa", QColor("#c084fc"))
+                label, color = ("Vision sửa", QColor("#C084FC"))
             elif ch.reason.startswith("👁") and ch.action == "removed":
-                label, color = ("👁 Vision xóa", QColor("#f87171"))
+                label, color = ("Vision xóa", QColor("#F87171"))
             else:
-                label, color = badge_map.get(ch.action, (ch.action, QColor("#e2e8f0")))
+                label, color = badge_map.get(ch.action, (ch.action, QColor("#E4E4E7")))
             status_text = f"{label}" + (
                 f" ({ch.reason})" if ch.reason and ch.action == "removed" and not ch.reason.startswith("👁") else ""
             )
@@ -768,16 +873,19 @@ class SubtitleCleanerDialog(QDialog):
             st_item.setToolTip(ch.reason)
 
             before_item = QTableWidgetItem(ch.before_text)
-            after_item = QTableWidgetItem(ch.after_text if ch.after_text else "— (Đã xóa) —")
+            before_item.setForeground(QColor("#A1A1AA") if ch.action != "keep" else QColor("#D4D4D8"))
+
+            after_item = QTableWidgetItem(ch.after_text if ch.after_text else "— Đã xóa —")
             if ch.action == "removed":
-                after_item.setForeground(QColor("#64748b"))
+                after_item.setForeground(QColor("#52525B"))
             elif ch.action in ("edited", "merged"):
-                after_item.setForeground(QColor("#4ade80"))
+                after_item.setForeground(QColor("#34D399"))
 
             self.preview_table.setItem(r_idx, 0, ts_item)
             self.preview_table.setItem(r_idx, 1, st_item)
             self.preview_table.setItem(r_idx, 2, before_item)
             self.preview_table.setItem(r_idx, 3, after_item)
+            self.preview_table.setRowHeight(r_idx, 32)
 
     def _on_apply(self) -> None:
         self._persist_current_settings()
@@ -790,4 +898,3 @@ class SubtitleCleanerDialog(QDialog):
         if self._models_worker is not None and self._models_worker.isRunning():
             self._models_worker.wait(2000)
         event.accept()
-

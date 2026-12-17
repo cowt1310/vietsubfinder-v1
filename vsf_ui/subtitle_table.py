@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -31,18 +32,26 @@ class SubtitleTableWidget(QTableWidget):
         self.setHorizontalHeaderLabels(["#", "Bắt đầu", "Kết thúc", "Nội dung phụ đề (Nhấp đúp để sửa)"])
         self.verticalHeader().setVisible(False)
         self.setAlternatingRowColors(True)
+        self.setShowGrid(False)
         self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
 
         header = self.horizontalHeader()
+        header.setHighlightSections(False)
         header.setSectionResizeMode(self.COL_INDEX, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(self.COL_START, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(self.COL_END, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(self.COL_TEXT, QHeaderView.ResizeMode.Stretch)
 
         self.setColumnWidth(self.COL_INDEX, 48)
-        self.setColumnWidth(self.COL_START, 102)
-        self.setColumnWidth(self.COL_END, 102)
+        self.setColumnWidth(self.COL_START, 114)
+        self.setColumnWidth(self.COL_END, 114)
+
+        self._mono_font = QFont("Cascadia Mono", 9)
+        self._mono_font.setStyleHint(QFont.StyleHint.Monospace)
+        self._idx_brush = QBrush(QColor("#71717A"))
+        self._low_conf_brush = QBrush(QColor("#FBBF24"))
+        self._time_brush = QBrush(QColor("#A1A1AA"))
 
         self._updating_programmatically = False
         self.cellClicked.connect(self._on_cell_clicked)
@@ -97,16 +106,22 @@ class SubtitleTableWidget(QTableWidget):
         idx_item = QTableWidgetItem(str(row + 1))
         idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
         idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        idx_item.setFont(self._mono_font)
+        idx_item.setForeground(self._low_conf_brush if entry.confidence < 0.72 else self._idx_brush)
         idx_item.setData(Qt.ItemDataRole.UserRole, float(entry.confidence))
         idx_item.setData(Qt.ItemDataRole.UserRole + 1, entry.crop_jpeg)
 
         start_item = QTableWidgetItem(ms_to_display_time(entry.start_ms))
         start_item.setData(Qt.ItemDataRole.UserRole, entry.start_ms)
         start_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        start_item.setFont(self._mono_font)
+        start_item.setForeground(self._time_brush)
 
         end_item = QTableWidgetItem(ms_to_display_time(entry.end_ms))
         end_item.setData(Qt.ItemDataRole.UserRole, entry.end_ms)
         end_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        end_item.setFont(self._mono_font)
+        end_item.setForeground(self._time_brush)
 
         text_item = QTableWidgetItem(entry.text)
         cam_note = " | Đã giữ ảnh màu gốc trong RAM" if entry.crop_jpeg else ""
@@ -117,7 +132,7 @@ class SubtitleTableWidget(QTableWidget):
         self.setItem(row, self.COL_END, end_item)
         self.setItem(row, self.COL_TEXT, text_item)
         line_cnt = max(1, entry.text.count("\n") + 1)
-        self.setRowHeight(row, 28 if line_cnt == 1 else min(72, 22 * line_cnt + 10))
+        self.setRowHeight(row, 32 if line_cnt == 1 else min(76, 22 * line_cnt + 14))
 
     def delete_selected_rows(self) -> None:
         selected_rows = sorted({idx.row() for idx in self.selectedIndexes()}, reverse=True)
