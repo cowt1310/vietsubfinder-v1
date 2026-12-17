@@ -319,3 +319,29 @@ def test_detector_preserves_static_subtitle_under_heavy_moving_background(tmp_pa
         s.start_ms <= 900 and s.end_ms >= 1800 for s in segs
     ), f"Missed static subtitle on moving bg: {[(s.start_ms, s.end_ms) for s in segs]}"
 
+
+def test_kmeans_preserves_both_lines_of_asymmetric_two_line_vietnamese_subtitle() -> None:
+    """Regression test: K-Means multi-row banding must NOT erase the shorter line of a 2-line subtitle."""
+    bgr = np.full((170, 1200, 3), (42, 46, 54), dtype=np.uint8)
+    pil_img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img)
+    font = _get_vi_font(36)
+
+    line1 = "Chính là người"
+    line2 = "đã trốn thoát khỏi Côn Luân Tiên Cung"
+    for line, ty in ((line1, 24), (line2, 92)):
+        bbox = draw.textbbox((0, 0), line, font=font)
+        tx = (1200 - (bbox[2] - bbox[0])) // 2
+        for ox, oy in ((-3, 0), (3, 0), (0, -3), (0, 3), (-2, -2), (2, 2), (-2, 2), (2, -2)):
+            draw.text((tx + ox, ty + oy), line, font=font, fill=(10, 10, 30))
+        draw.text((tx, ty), line, font=font, fill=(255, 255, 255))
+
+    frame_bgr = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+    cleaned = apply_kmeans_text_filter(frame_bgr, num_clusters=3)
+
+    engine = SubtitleOCREngine(language="vi", prefer_gpu=True)
+    txt, conf = engine.recognize_crop(cleaned, min_confidence=0.45)
+    assert "Chính là người" in txt, f"Line 1 was erased by K-Means: {txt!r}"
+    assert "Côn Luân Tiên Cung" in txt, f"Line 2 was erased by K-Means: {txt!r}"
+    assert conf > 0.85
+

@@ -116,6 +116,8 @@ class SubtitleTableWidget(QTableWidget):
         self.setItem(row, self.COL_START, start_item)
         self.setItem(row, self.COL_END, end_item)
         self.setItem(row, self.COL_TEXT, text_item)
+        line_cnt = max(1, entry.text.count("\n") + 1)
+        self.setRowHeight(row, 28 if line_cnt == 1 else min(72, 22 * line_cnt + 10))
 
     def delete_selected_rows(self) -> None:
         selected_rows = sorted({idx.row() for idx in self.selectedIndexes()}, reverse=True)

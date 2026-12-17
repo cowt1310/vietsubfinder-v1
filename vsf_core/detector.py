@@ -320,12 +320,31 @@ def apply_kmeans_text_filter(bgr_crop: np.ndarray, num_clusters: int = 3) -> np.
 
     clean_fg = np.zeros_like(fg)
     if letter_bodies:
-        med_top = float(np.median([b[1] for b in letter_bodies]))
-        med_bot = float(np.median([b[1] + b[3] for b in letter_bodies]))
-        med_h = max(12.0, med_bot - med_top)
-        band_top = med_top - 0.85 * med_h
-        band_bot = med_bot + 0.55 * med_h
-        letter_xs = [(b[0], b[0] + b[2]) for b in letter_bodies]
+        # Cluster letter bodies by vertical row so 2-line subtitles (where one line is shorter
+        # than the other) preserve BOTH rows instead of letting median-Y erase the shorter line!
+        sorted_bodies = sorted(letter_bodies, key=lambda b: b[1] + 0.5 * b[3])
+        body_rows: list[list[tuple[int, int, int, int]]] = [[sorted_bodies[0]]]
+        for b in sorted_bodies[1:]:
+            b_yc = b[1] + 0.5 * b[3]
+            cur_row = body_rows[-1]
+            row_yc = float(np.median([x[1] + 0.5 * x[3] for x in cur_row]))
+            row_h = max(12.0, float(np.median([x[3] for x in cur_row])))
+            if abs(b_yc - row_yc) <= 0.70 * max(row_h, float(b[3])):
+                cur_row.append(b)
+            else:
+                body_rows.append([b])
+
+        valid_rows = [r for r in body_rows if len(r) >= 3]
+        if not valid_rows:
+            valid_rows = [max(body_rows, key=len)]
+
+        row_bands: list[tuple[float, float, float, list[tuple[int, int]]]] = []
+        for row in valid_rows:
+            r_top = float(np.median([b[1] for b in row]))
+            r_bot = float(np.median([b[1] + b[3] for b in row]))
+            r_h = max(12.0, r_bot - r_top)
+            r_xs = [(b[0], b[0] + b[2]) for b in row]
+            row_bands.append((r_top - 0.85 * r_h, r_bot + 0.55 * r_h, r_h, r_xs))
 
         for cid in surviving:
             cx = int(stats[cid, cv2.CC_STAT_LEFT])
@@ -334,13 +353,20 @@ def apply_kmeans_text_filter(bgr_crop: np.ndarray, num_clusters: int = 3) -> np.
             ch = int(stats[cid, cv2.CC_STAT_HEIGHT])
             area = int(stats[cid, cv2.CC_STAT_AREA])
             yc = cy + 0.5 * ch
-            if not (band_top <= yc <= band_bot):
-                continue
-            if area < 90:
-                xc = cx + 0.5 * cw
-                if not any((lx1 - 0.75 * med_h) <= xc <= (lx2 + 0.75 * med_h) for lx1, lx2 in letter_xs):
-                    continue
-            clean_fg[cc == cid] = 255
+            xc = cx + 0.5 * cw
+
+            matched_band = False
+            for band_top, band_bot, r_h, r_xs in row_bands:
+                if band_top <= yc <= band_bot:
+                    if area < 90:
+                        if any((lx1 - 0.75 * r_h) <= xc <= (lx2 + 0.75 * r_h) for lx1, lx2 in r_xs):
+                            matched_band = True
+                            break
+                    else:
+                        matched_band = True
+                        break
+            if matched_band:
+                clean_fg[cc == cid] = 255
     else:
         for cid in surviving:
             clean_fg[cc == cid] = 255
