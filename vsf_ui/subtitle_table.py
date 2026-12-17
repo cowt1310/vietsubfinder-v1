@@ -84,7 +84,15 @@ class SubtitleTableWidget(QTableWidget):
             self._unseen_added = 0
         self._update_jump_button()
 
-    def _on_vscroll_range_changed(self, _min_val: int, _max_val: int) -> None:
+    def _on_vscroll_range_changed(self, _min_val: int, max_val: int) -> None:
+        # Qt updates verticalScrollBar().maximum() asynchronously after insertRow()/setRowHeight().
+        # Pin to the real new maximum whenever sticky auto-scroll is active so live streaming never stalls!
+        if self._sticky_scroll and max_val > 0:
+            self._updating_programmatically = True
+            try:
+                self.verticalScrollBar().setValue(max_val)
+            finally:
+                self._updating_programmatically = False
         self._update_jump_button()
 
     def _update_jump_button(self) -> None:
@@ -122,6 +130,9 @@ class SubtitleTableWidget(QTableWidget):
         self._updating_programmatically = True
         try:
             self.scrollToBottom()
+            sb = self.verticalScrollBar()
+            if sb.maximum() > 0:
+                sb.setValue(sb.maximum())
         finally:
             self._updating_programmatically = False
         self._update_jump_button()
@@ -157,9 +168,7 @@ class SubtitleTableWidget(QTableWidget):
             self.rowSelected.emit(-1)
 
     def add_entry(self, entry: SubtitleEntry, auto_scroll: bool = True) -> None:
-        sb = self.verticalScrollBar()
-        was_at_bottom = (sb.maximum() == 0) or (sb.value() >= sb.maximum())
-        should_scroll = auto_scroll and self._sticky_scroll and was_at_bottom
+        should_scroll = auto_scroll and self._sticky_scroll
         self._updating_programmatically = True
         try:
             row = self.rowCount()
@@ -167,6 +176,9 @@ class SubtitleTableWidget(QTableWidget):
             self._populate_row(row, entry)
             if should_scroll:
                 self.scrollToBottom()
+                sb = self.verticalScrollBar()
+                if sb.maximum() > 0:
+                    sb.setValue(sb.maximum())
             elif auto_scroll:
                 self._unseen_added += 1
         finally:
