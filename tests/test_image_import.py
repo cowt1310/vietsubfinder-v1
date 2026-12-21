@@ -127,3 +127,14 @@ def test_ai_text_pass_never_drops_rows_without_text(monkeypatch) -> None:
         ai.AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0),
     )
     assert [(e.start_ms, e.text) for e in rep.entries] == [(1_000, "")]
+
+
+def test_import_without_ocr_loads_all_images_empty_and_fast(tmp_path: Path) -> None:
+    from vsf_core.ocr_engine import SubtitleOCREngine
+
+    _write_png(tmp_path / "sub_0001_00_00_01_000__00_00_02_000.png")
+    _write_png(tmp_path / "sub_0002_00_00_03_000__00_00_04_000.png")
+    engine = SubtitleOCREngine(language="images_only", prefer_gpu=False)  # what "Không OCR" uses
+    entries = run_image_import(tmp_path, engine)
+    assert [(e.start_ms, e.text, e.confidence) for e in entries] == [(1_000, "", 0.0), (3_000, "", 0.0)]
+    assert all(e.crop_jpeg for e in entries)  # crops kept for AI Vision

@@ -1057,6 +1057,20 @@ class MainWindow(QMainWindow):
                 "sub_0001_00_00_52_766__00_00_53_565.jpg (tool này) hoặc 0_00_52_766__0_00_53_565_….jpeg (VideoSubFinder gốc).",
             )
             return
+        mode_box = QMessageBox(self)
+        mode_box.setWindowTitle("Cách đọc chữ")
+        mode_box.setText(
+            f"Thư mục có {count} ảnh. Đọc chữ bằng cách nào?\n\n"
+            f"• OCR trong máy: khoảng {max(1, round(count * 0.15 / 60))} phút với GPU.\n"
+            f"• Không OCR: nạp ảnh vào bảng ngay (chữ trống), sau đó bấm 'Lọc rác & AI' → 'AI Vision Toàn bộ' để AI đọc."
+        )
+        btn_ocr = mode_box.addButton("OCR trong máy", QMessageBox.ButtonRole.AcceptRole)
+        btn_no_ocr = mode_box.addButton("Không OCR (để AI Vision đọc)", QMessageBox.ButtonRole.AcceptRole)
+        mode_box.addButton("Hủy", QMessageBox.ButtonRole.RejectRole)
+        mode_box.exec()
+        if mode_box.clickedButton() not in (btn_ocr, btn_no_ocr):
+            return
+        skip_ocr = mode_box.clickedButton() is btn_no_ocr
         if self.sub_table.rowCount() > 0:
             ans = QMessageBox.question(
                 self,
@@ -1071,8 +1085,9 @@ class MainWindow(QMainWindow):
         self._stop_preview_playback()
 
         lang_code = str(self.combo_lang.currentData())
+        # "images_only" engine loads no OCR model, so recognize_crop returns "" instantly
         cfg = ScanConfig(
-            language="vi" if lang_code == "images_only" else lang_code,
+            language="images_only" if skip_ocr else ("vi" if lang_code == "images_only" else lang_code),
             min_ocr_confidence=float(self.spin_conf.value()),
             prefer_gpu=self.chk_use_gpu.isChecked(),
         )
