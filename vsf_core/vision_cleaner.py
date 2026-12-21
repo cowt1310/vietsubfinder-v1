@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from vsf_core.ai_cleaner import (
+    AI_STYLE_PROFILES,
     DEFAULT_GEMINI_MODELS,
     AICleanerConfig,
     FatalAIConfigError,
@@ -31,12 +32,24 @@ _VISION_SYSTEM_PROMPT = """Bạn là chuyên gia đọc phụ đề phim (Hardsu
 
 Quy tắc bắt buộc:
 1. Nhìn trực tiếp từng dải ảnh màu gốc theo ĐÚNG số thứ tự #1 đến #N và chép lại chính xác câu phụ đề xuất hiện trong dải đó.
-2. Gõ chuẩn 100% dấu tiếng Việt, phân biệt chính xác "ngươi" vs "người", tách từ tự nhiên, giữ đúng dấu ba chấm "..." nếu trên ảnh có "...", và giữ nguyên ngôn ngữ gốc (không dịch).
-3. Nếu một dải ảnh KHÔNG có phụ đề, chỉ có nhiễu nền, hoặc chỉ chứa logo/watermark web phim (ví dụ HHPANDA.ME, HHPANDA.ST, Vietsub bởi...) -> đặt "drop": true và "text": "".
+2. Gõ chuẩn dấu câu, chính tả, tách từ tự nhiên, giữ đúng dấu ba chấm "..." nếu trên ảnh có "...", và giữ nguyên ngôn ngữ gốc (không dịch).
+3. Nếu một dải ảnh KHÔNG có phụ đề, chỉ có nhiễu nền, hoặc chỉ chứa logo/watermark/tên miền web phim (ví dụ "Vietsub bởi...", "Subteam...") -> đặt "drop": true và "text": "".
 4. Nếu một dải vừa có câu thoại vừa dính watermark web phim -> chỉ giữ câu thoại, bỏ watermark.
 5. KHÔNG được bỏ sót hoặc gộp số id. Trả về ĐÚNG đủ N phần tử theo thứ tự id từ 1 đến N.
 6. Chỉ trả về duy nhất một mảng JSON hợp lệ theo mẫu:
 [{"id": 1, "text": "câu phụ đề đọc từ dải #1", "drop": false}]"""
+
+
+def build_vision_system_prompt(config: AICleanerConfig) -> str:
+    """Compose the Vision OCR system prompt from generic core rules + optional profile/custom notes."""
+    parts = [_VISION_SYSTEM_PROMPT]
+    profile_rule = AI_STYLE_PROFILES.get(config.style_profile, ("", ""))[1].strip()
+    if profile_rule:
+        parts.append(profile_rule)
+    custom = config.custom_instructions.strip()
+    if custom:
+        parts.append(f"Ghi chú riêng cho phim hiện tại:\n{custom}")
+    return "\n\n".join(parts)
 
 
 def encode_crop_jpeg(
@@ -331,7 +344,7 @@ def proofread_subtitles_with_hybrid_vision(
                     should_cancel=should_cancel,
                     status_cb=(lambda msg, _s=vb_idx + 1: progress_cb(_s, total_steps, msg)) if progress_cb else None,
                     image_jpeg=contact_jpeg,
-                    system_prompt=_VISION_SYSTEM_PROMPT,
+                    system_prompt=build_vision_system_prompt(config),
                     user_prompt_override=user_prompt,
                 )
             else:
@@ -340,8 +353,9 @@ def proofread_subtitles_with_hybrid_vision(
                     config=config,
                     key_cursor=key_cursor,
                     image_jpeg=contact_jpeg,
-                    system_prompt=_VISION_SYSTEM_PROMPT,
+                    system_prompt=build_vision_system_prompt(config),
                     user_prompt_override=user_prompt,
+                    should_cancel=should_cancel,
                 )
 
             by_id: dict[int, dict[str, Any]] = {}
@@ -379,6 +393,8 @@ def proofread_subtitles_with_hybrid_vision(
                 base_url=config.base_url,
                 batch_size=config.batch_size,
                 language_hint=config.language_hint,
+                style_profile=config.style_profile,
+                custom_instructions=config.custom_instructions,
                 timeout_sec=config.timeout_sec,
                 max_transient_retries=config.max_transient_retries,
                 retry_delay_sec=config.retry_delay_sec,

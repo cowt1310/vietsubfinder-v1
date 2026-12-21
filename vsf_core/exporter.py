@@ -37,7 +37,9 @@ def export_srt(entries: list[SubtitleEntry], output_path: str | Path) -> Path:
 
 
 _BLOCK_SPLIT_RE = re.compile(r"\r?\n\r?\n+")
-_ARROW_RE = re.compile(r"(.+?)\s*-->\s*(.+)")
+# Capture only the two timestamps so trailing SRT position tags ("X1:.. X2:..") or styling are ignored
+_TS_PATTERN = r"\d+:\d{2}:\d{2}[,.]\d{1,3}"
+_ARROW_RE = re.compile(rf"^\s*({_TS_PATTERN})\s*-->\s*({_TS_PATTERN})")
 
 
 def parse_srt(content: str) -> list[SubtitleEntry]:
@@ -54,8 +56,12 @@ def parse_srt(content: str) -> list[SubtitleEntry]:
         m = _ARROW_RE.match(lines[ts_line_idx])
         if not m:
             continue
-        start_ms = srt_timestamp_to_ms(m.group(1))
-        end_ms = srt_timestamp_to_ms(m.group(2))
+        try:
+            start_ms = srt_timestamp_to_ms(m.group(1))
+            end_ms = srt_timestamp_to_ms(m.group(2))
+        except ValueError:
+            # Skip one malformed cue instead of failing the whole import
+            continue
         text = "\n".join(lines[ts_line_idx + 1 :]).strip()
         if text:
             entries.append(

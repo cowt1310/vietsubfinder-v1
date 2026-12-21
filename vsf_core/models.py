@@ -108,7 +108,7 @@ def ms_to_display_time(ms: int) -> str:
     return ms_to_srt_timestamp(ms).replace(",", ".")
 
 
-_SRT_TS_RE = re.compile(r"^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*$")
+_SRT_TS_RE = re.compile(r"^\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*$")
 
 
 def srt_timestamp_to_ms(ts: str) -> int:

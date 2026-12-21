@@ -137,6 +137,7 @@ class MainWindow(QMainWindow):
         self._trim_start_ms: int = 0
         self._trim_end_ms: int = 0
         self._worker: ExtractionWorker | None = None
+        self._close_after_worker = False
         self._last_export_dir: str = ""
         self._undo_stack: list[list[SubtitleEntry]] = []
 
@@ -752,6 +753,7 @@ class MainWindow(QMainWindow):
             if ans == QMessageBox.StandardButton.Cancel:
                 return
             if ans == QMessageBox.StandardButton.Yes:
+                self._push_undo_snapshot()
                 self.sub_table.clear_entries()
 
         lang_code = str(self.combo_lang.currentData())
@@ -978,6 +980,24 @@ class MainWindow(QMainWindow):
         try:
             content = Path(path).read_text(encoding="utf-8-sig")
             entries = parse_srt(content)
+            if not entries:
+                QMessageBox.warning(
+                    self,
+                    "Không đọc được phụ đề",
+                    f"Không tìm thấy dòng phụ đề hợp lệ nào trong {Path(path).name}. Bảng hiện tại được giữ nguyên.",
+                )
+                return
+            if self.sub_table.rowCount() > 0:
+                ans = QMessageBox.question(
+                    self,
+                    "Thay thế bảng phụ đề",
+                    f"Nhập {len(entries)} dòng từ {Path(path).name} sẽ thay thế "
+                    f"{self.sub_table.rowCount()} dòng đang có trên bảng.\n"
+                    f"Bạn vẫn có thể bấm 'Hoàn tác' để lấy lại bảng cũ. Tiếp tục?",
+                )
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+                self._push_undo_snapshot()
             self.sub_table.clear_entries()
             for item in entries:
                 self.sub_table.add_entry(item, auto_scroll=False)
@@ -1021,9 +1041,19 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self._stop_preview_playback()
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.request_cancel()
-            self._worker.wait(4000)
+        worker = self._worker
+        if worker is not None and worker.isRunning():
+            worker.request_cancel()
+            if not worker.wait(4000):
+                # Never destroy a running QThread (Qt aborts the process). Keep the window open,
+                # and close automatically once the worker finishes its current OCR step / model download.
+                event.ignore()
+                self.btn_stop.setEnabled(False)
+                self.lbl_status.setText("Đang dừng tiến trình quét — ứng dụng sẽ tự đóng ngay khi dừng xong...")
+                if not self._close_after_worker:
+                    self._close_after_worker = True
+                    worker.finished.connect(self.close, Qt.ConnectionType.QueuedConnection)
+                return
         if self._preview_cap is not None:
             self._preview_cap.release()
             self._preview_cap = None

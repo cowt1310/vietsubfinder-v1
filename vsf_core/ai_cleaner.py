@@ -35,18 +35,36 @@ _NON_TEXT_MODEL_TOKENS = ("tts", "image", "audio", "embedding", "robotics", "com
 class FatalAIConfigError(RuntimeError):
     """Non-retryable configuration error (e.g. retired/missing model 404 or invalid API key 400/401)."""
 
-_SYSTEM_PROMPT = """Bạn là chuyên gia biên tập và hiệu đính phụ đề phim (Hardsub OCR).
+AI_STYLE_PROFILES: dict[str, tuple[str, str]] = {
+    "general": (
+        "Phổ thông (Mọi thể loại)",
+        "",
+    ),
+    "historical": (
+        "Cổ trang / Tiên hiệp / Kiếm hiệp",
+        (
+            "Hồ sơ bổ sung (Cổ trang / Tiên hiệp): kiểm tra nhất quán đại từ ngôi thứ hai khi bối cảnh "
+            'dùng xưng hô cổ trang ("ta", "huynh", "muội", "sư phụ", "đại nhân", "tiền bối"...): '
+            'nếu nhân vật gọi trực tiếp đối phương thì sửa lỗi OCR "người" -> "ngươi"; '
+            'KHÔNG đổi danh từ chỉ con người nói chung ("một người", "người đời", "không một bóng người").'
+        ),
+    ),
+}
+
+_BASE_SYSTEM_PROMPT = """Bạn là chuyên gia biên tập và hiệu đính phụ đề phim (Hardsub OCR).
 Nhiệm vụ của bạn là sửa lỗi nhận diện chữ (OCR) cho danh sách câu phụ đề đầu vào ở dạng JSON:
 [{"id": 1, "text": "..."}, ...]
 
 Quy tắc bắt buộc:
-1. Chỉ sửa lỗi OCR: lỗi sai dấu thanh tiếng Việt (ví dụ "Khống hổ" -> "Không hổ", "Chầm Vương" -> "Châm Vương", "nói rẽ" -> "nói rõ", "mỗi hận" -> "mối hận"), lỗi nuốt/thiếu phụ âm cuối hoặc sai cụm từ cố định (ví dụ "cỏ con" -> "cỏn con", "bản lĩ" -> "bản lĩnh"), lỗi dính từ ("ôngmộtcở hội rattầy" -> "ông một cơ hội ra tay"), lỗi nhầm ký tự ("VậM" -> "Vậy", "cô ấg" -> "cô ấy"), ký tự rác thừa. Ưu tiên sửa dấu/chữ sát mặt chữ OCR nhất, KHÔNG tự bịa từ mới làm lệch nghĩa gốc (ví dụ "nguời mỗi hận" -> "nguôi mối hận", không đổi thành "nguôi ngoai hận").
-2. Kiểm tra nhất quán đại từ ngôi thứ hai trong phim cổ trang/tiên hiệp: khi bối cảnh thoại dùng xưng hô cổ trang ("ta", "huynh", "muội", "sư phụ", "tiểu tử", "đại nhân", "tiền bối"...) và nhân vật đang gọi trực tiếp đối phương, sửa lỗi OCR "người" -> "ngươi" (ví dụ "Người đi theo..." -> "Ngươi đi theo...", "chủ nhân nhà người" -> "chủ nhân nhà ngươi", "ta đưa người về" -> "ta đưa ngươi về"). KHÔNG đổi danh từ chỉ con người nói chung ("một người", "người đời", "không một bóng người").
-3. GIỮ NGUYÊN ý nghĩa, văn phong nhân vật, ngôn ngữ gốc (không dịch sang ngôn ngữ khác) và giữ dấu ba chấm "..." ở cuối các câu nói ngập ngừng/bỏ lửng.
-4. Nếu một dòng hoàn toàn là rác OCR vô nghĩa (kể cả ký tự đơn lẻ rời rạc như "À", "Ạ", "Ơ." do nhiễu nền không ăn nhập ngữ cảnh) hoặc là dòng credit/watermark web phim, đặt "drop": true và "text": "".
-5. KHÔNG được thêm, bớt hay đổi số "id". Trả về ĐÚNG số lượng phần tử và đúng từng "id".
-6. Chỉ trả về duy nhất một mảng JSON hợp lệ có cấu trúc:
+1. Chỉ sửa lỗi OCR: lỗi sai dấu thanh, lỗi nuốt/nhầm ký tự cuối, lỗi dính từ thiếu khoảng trắng, ký tự rác thừa. Ưu tiên sửa sát mặt chữ OCR nhất, KHÔNG tự bịa từ mới làm lệch nghĩa gốc.
+2. GIỮ NGUYÊN ý nghĩa, văn phong nhân vật, ngôn ngữ gốc (không dịch sang ngôn ngữ khác) và giữ dấu ba chấm "..." ở cuối các câu nói ngập ngừng/bỏ lửng.
+3. Nếu một dòng hoàn toàn là rác OCR vô nghĩa (kể cả ký tự đơn lẻ rời rạc do nhiễu nền không ăn nhập ngữ cảnh) hoặc là dòng credit/watermark web phim, đặt "drop": true và "text": "".
+4. KHÔNG được thêm, bớt hay đổi số "id". Trả về ĐÚNG số lượng phần tử và đúng từng "id".
+5. Chỉ trả về duy nhất một mảng JSON hợp lệ có cấu trúc:
 [{"id": 1, "text": "câu đã sửa sạch", "drop": false}]"""
+
+# Backward-compatible alias for generic default system prompt
+_SYSTEM_PROMPT = _BASE_SYSTEM_PROMPT
 
 
 @dataclass(slots=True)
@@ -59,10 +77,24 @@ class AICleanerConfig:
     base_url: str = "http://localhost:11434/v1"
     batch_size: int = 60
     language_hint: str = "Tiếng Việt"
+    style_profile: str = "general"  # "general" | "historical"
+    custom_instructions: str = ""
     timeout_sec: int = 90
     max_transient_retries: int = 4
     retry_delay_sec: float = 2.0
     inter_batch_delay_sec: float = 0.8
+
+
+def build_ai_system_prompt(config: AICleanerConfig) -> str:
+    """Compose the text-proofreading system prompt from generic core rules + optional profile/custom notes."""
+    parts = [_BASE_SYSTEM_PROMPT]
+    profile_rule = AI_STYLE_PROFILES.get(config.style_profile, ("", ""))[1].strip()
+    if profile_rule:
+        parts.append(profile_rule)
+    custom = config.custom_instructions.strip()
+    if custom:
+        parts.append(f"Ghi chú riêng cho phim hiện tại:\n{custom}")
+    return "\n\n".join(parts)
 
 
 def parse_api_keys(raw_text: str) -> list[str]:
@@ -181,7 +213,8 @@ def list_available_models(config: AICleanerConfig) -> list[str]:
         for key in config.api_keys:
             resp = requests.get(
                 f"{GEMINI_API_ROOT}/models",
-                params={"key": key, "pageSize": 100},
+                params={"pageSize": 100},
+                headers=_gemini_headers(key),
                 timeout=20,
             )
             if resp.status_code == 200:
@@ -213,6 +246,28 @@ def list_available_models(config: AICleanerConfig) -> list[str]:
     data = resp.json()
     items = data.get("data", []) if isinstance(data, dict) else []
     return sorted(str(m.get("id", "")) for m in items if m.get("id"))
+
+
+def _gemini_headers(api_key: str) -> dict[str, str]:
+    """Send the Gemini key in a header (never in the URL query, which leaks into error messages/logs)."""
+    return {"x-goog-api-key": api_key}
+
+
+def _redact_keys(message: str, keys: list[str]) -> str:
+    """Mask any API key that might appear inside an error string before it reaches the UI."""
+    out = message
+    for k in keys:
+        if k and len(k) >= 6:
+            out = out.replace(k, k[:4] + "…")
+    return out
+
+
+def _describe_network_error(exc: requests.RequestException, keys: list[str]) -> str:
+    kind = "Hết thời gian chờ" if isinstance(exc, requests.Timeout) else "Lỗi kết nối mạng"
+    return _redact_keys(f"{kind} ({type(exc).__name__})", keys)
+
+
+_TRANSIENT_NET_ERRORS = (requests.Timeout, requests.ConnectionError)
 
 
 def _cancellable_sleep(seconds: float, should_cancel: Callable[[], bool] | None) -> bool:
@@ -267,7 +322,7 @@ def _call_gemini_batch(
             }
         )
     body = {
-        "systemInstruction": {"parts": [{"text": system_prompt or _SYSTEM_PROMPT}]},
+        "systemInstruction": {"parts": [{"text": system_prompt or build_ai_system_prompt(config)}]},
         "contents": [{"role": "user", "parts": user_parts}],
         "generationConfig": {
             "temperature": 0.1,
@@ -297,7 +352,16 @@ def _call_gemini_batch(
                     raise RuntimeError("Đã hủy theo yêu cầu.")
                 idx = (start_idx + attempt) % n_keys
                 api_key = config.api_keys[idx]
-                resp = requests.post(url, params={"key": api_key}, json=body, timeout=config.timeout_sec)
+                try:
+                    resp = requests.post(
+                        url, headers=_gemini_headers(api_key), json=body, timeout=config.timeout_sec
+                    )
+                except _TRANSIENT_NET_ERRORS as exc:
+                    # Timeout / dropped connection: rotate to the next key and retry with backoff
+                    last_error = _describe_network_error(exc, config.api_keys)
+                    key_cursor[0] = (idx + 1) % n_keys
+                    saw_transient = True
+                    continue
 
                 if resp.status_code == 200:
                     key_cursor[0] = idx
@@ -353,7 +417,7 @@ def _call_gemini_batch(
                 wait_sec = float(config.retry_delay_sec) * (round_idx + 1)
                 if status_cb:
                     status_cb(
-                        f"Server Google đang bận (503) — tự thử lại lần {round_idx + 2}/{max_rounds} sau {wait_sec:.0f}s..."
+                        f"Server Google đang bận hoặc mất kết nối — tự thử lại lần {round_idx + 2}/{max_rounds} sau {wait_sec:.0f}s..."
                     )
                 if _cancellable_sleep(wait_sec, should_cancel):
                     raise RuntimeError("Đã hủy theo yêu cầu.")
@@ -389,6 +453,7 @@ def _call_openai_compat_batch(
     image_jpeg: bytes | None = None,
     system_prompt: str | None = None,
     user_prompt_override: str | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Send one text or vision batch to Ollama Local or any OpenAI-compatible chat completions endpoint."""
     base = config.base_url.rstrip("/")
@@ -412,38 +477,57 @@ def _call_openai_compat_batch(
         "model": config.model.strip() or "qwen2.5:7b",
         "temperature": 0.1,
         "messages": [
-            {"role": "system", "content": system_prompt or _SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt or build_ai_system_prompt(config)},
             {"role": "user", "content": user_content},
         ],
     }
 
     keys_to_try = config.api_keys if config.api_keys else [""]
     n_keys = len(keys_to_try)
-    start_idx = key_cursor[0]
     last_error = ""
+    max_rounds = max(1, 1 + int(config.max_transient_retries))
 
-    for attempt in range(n_keys):
-        idx = (start_idx + attempt) % n_keys
-        api_key = keys_to_try[idx]
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+    for round_idx in range(max_rounds):
+        start_idx = key_cursor[0]
+        saw_network_error = False
 
-        resp = requests.post(url, headers=headers, json=body, timeout=config.timeout_sec)
-        if resp.status_code == 200:
-            key_cursor[0] = idx
-            data = resp.json()
-            choices = data.get("choices") or []
-            if not choices:
-                raise RuntimeError("API không trả về choices.")
-            content = str(choices[0].get("message", {}).get("content", ""))
-            return _extract_json_array(content)
+        for attempt in range(n_keys):
+            if should_cancel and should_cancel():
+                raise RuntimeError("Đã hủy theo yêu cầu.")
+            idx = (start_idx + attempt) % n_keys
+            api_key = keys_to_try[idx]
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
 
-        last_error = f"HTTP {resp.status_code}: {resp.text[:240]}"
-        if resp.status_code in (429, 403, 503):
-            key_cursor[0] = (idx + 1) % n_keys
+            try:
+                resp = requests.post(url, headers=headers, json=body, timeout=config.timeout_sec)
+            except _TRANSIENT_NET_ERRORS as exc:
+                # Timeout / dropped connection (e.g. Ollama still loading a model): rotate, then retry with backoff
+                last_error = _describe_network_error(exc, config.api_keys)
+                key_cursor[0] = (idx + 1) % n_keys
+                saw_network_error = True
+                continue
+            if resp.status_code == 200:
+                key_cursor[0] = idx
+                data = resp.json()
+                choices = data.get("choices") or []
+                if not choices:
+                    raise RuntimeError("API không trả về choices.")
+                content = str(choices[0].get("message", {}).get("content", ""))
+                return _extract_json_array(content)
+
+            last_error = f"HTTP {resp.status_code}: {_redact_keys(resp.text[:240], config.api_keys)}"
+            if resp.status_code in (429, 403, 503):
+                key_cursor[0] = (idx + 1) % n_keys
+                continue
+            raise RuntimeError(f"OpenAI/Ollama API lỗi ({last_error})")
+
+        if saw_network_error and round_idx + 1 < max_rounds:
+            if _cancellable_sleep(float(config.retry_delay_sec) * (round_idx + 1), should_cancel):
+                raise RuntimeError("Đã hủy theo yêu cầu.")
             continue
-        raise RuntimeError(f"OpenAI/Ollama API lỗi ({last_error})")
+        break
 
     raise RuntimeError(f"API lỗi sau khi thử hết key ({last_error})")
 
@@ -521,7 +605,7 @@ def proofread_subtitles_with_ai(
                     status_cb=(lambda msg, _b=b_idx: progress_cb(_b + 1, total_batches, msg)) if progress_cb else None,
                 )
             else:
-                ai_items = _call_openai_compat_batch(payload, config, key_cursor)
+                ai_items = _call_openai_compat_batch(payload, config, key_cursor, should_cancel=should_cancel)
 
             by_id: dict[int, dict[str, Any]] = {}
             for obj in ai_items:

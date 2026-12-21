@@ -82,8 +82,12 @@ def test_gemini_proofread_preserves_timestamps_and_rotates_on_429() -> None:
         report = proofread_subtitles_with_ai(entries, cfg)
 
     assert mock_post.call_count == 2
-    assert "AIzaKeyExhausted" in mock_post.call_args_list[0].kwargs.get("params", {}).get("key", "")
-    assert "AIzaKeyHealthy" in mock_post.call_args_list[1].kwargs.get("params", {}).get("key", "")
+    assert mock_post.call_args_list[0].kwargs["headers"]["x-goog-api-key"] == "AIzaKeyExhausted"
+    assert mock_post.call_args_list[1].kwargs["headers"]["x-goog-api-key"] == "AIzaKeyHealthy"
+    # The key must never appear in the URL or query string (it would leak into error messages/logs)
+    for call in mock_post.call_args_list:
+        assert "key" not in (call.kwargs.get("params") or {})
+        assert "AIza" not in str(call.args[0] if call.args else call.kwargs.get("url", ""))
 
     assert len(report.entries) == 2
     assert report.entries[0].text == "Không hổ là đồ đệ của Khoái Thủ Châm Vương"
@@ -320,3 +324,63 @@ def test_gemini_prolonged_503_falls_back_to_alternate_flash_lite() -> None:
     assert report.edited_count == 1
     assert any("gemini-2.5-flash-lite" in w for w in report.warnings)
 
+
+
+def test_gemini_timeout_rotates_key_and_retries_without_leaking_key() -> None:
+    import requests as _rq
+
+    entries = [SubtitleEntry(1, 1000, 2000, "Xin chao", 0.9)]
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": '[{"id": 1, "text": "Xin chào", "drop": false}]'}]}}]
+    }
+    secret = "AIzaSecretKeyTimeout123"
+    leaky = _rq.ConnectionError(f"Max retries exceeded with url: /v1beta/models/x?key={secret}")
+    cfg = AICleanerConfig(provider="gemini", api_keys=[secret, "AIzaSecondKey456"], retry_delay_sec=0.0)
+    with patch("vsf_core.ai_cleaner.requests.post", side_effect=[_rq.Timeout("read timed out"), leaky, resp_ok]) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 3
+    assert report.entries[0].text == "Xin chào"
+    assert report.entries[0].start_ms == 1000 and report.entries[0].end_ms == 2000
+    assert not any(secret in w for w in report.warnings)
+
+
+def test_gemini_persistent_network_failure_keeps_batch_and_hides_key() -> None:
+    import requests as _rq
+
+    entries = [SubtitleEntry(1, 1000, 2000, "Xin chao", 0.9)]
+    secret = "AIzaSecretKeyOffline789"
+    cfg = AICleanerConfig(provider="gemini", api_keys=[secret], retry_delay_sec=0.0, max_transient_retries=2)
+    err = _rq.ConnectionError(f"HTTPSConnectionPool url: /v1beta/models/x?key={secret}")
+    with patch("vsf_core.ai_cleaner.requests.post", side_effect=err) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 3  # 1 try + 2 retries
+    assert report.entries[0].text == "Xin chao"
+    assert report.warnings and not any(secret in w for w in report.warnings)
+
+
+def test_openai_compatible_retries_after_timeout() -> None:
+    import requests as _rq
+
+    entries = [SubtitleEntry(1, 500, 1800, "Hom qua", 0.85)]
+    resp_ok = MagicMock(status_code=200)
+    resp_ok.json.return_value = {"choices": [{"message": {"content": '[{"id": 1, "text": "Hôm qua"}]'}}]}
+    cfg = AICleanerConfig(provider="openai_compatible", api_keys=[], retry_delay_sec=0.0)
+    with patch("vsf_core.ai_cleaner.requests.post", side_effect=[_rq.Timeout("slow model load"), resp_ok]) as mock_post:
+        report = proofread_subtitles_with_ai(entries, cfg)
+
+    assert mock_post.call_count == 2
+    assert report.entries[0].text == "Hôm qua"
+
+
+def test_list_available_models_sends_key_in_header() -> None:
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"models": []}
+    cfg = AICleanerConfig(provider="gemini", api_keys=["AIzaListKey"])
+    with patch("vsf_core.ai_cleaner.requests.get", return_value=resp) as mock_get:
+        list_available_models(cfg)
+    kwargs = mock_get.call_args.kwargs
+    assert kwargs["headers"]["x-goog-api-key"] == "AIzaListKey"
+    assert "key" not in kwargs.get("params", {})
