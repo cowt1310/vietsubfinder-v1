@@ -1,4 +1,4 @@
-"""Option 2: OCR a folder of subtitle images saved by this tool and turn them into SubtitleEntry rows."""
+"""Option 2: OCR a folder of timestamp-named subtitle images (this tool, original VideoSubFinder, ...) into SubtitleEntry rows."""
 
 from __future__ import annotations
 
@@ -16,27 +16,21 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp"}
 # Old saves carry only a start time: end = next image's start, capped at this length
 MAX_GUESSED_DURATION_MS = 3000
 
-_TS = r"(\d+)_(\d{2})_(\d{2})_(\d{3})"
-# sub_0001_00_00_52_766.png (old) or sub_0001_00_00_52_766__00_00_53_565.png (new)
-_NAME_RE = re.compile(rf"^sub_\d+_{_TS}(?:__{_TS})?$", flags=re.IGNORECASE)
-
-
-def _ms(h: str, m: str, s: str, ms: str) -> int:
-    return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms)
+# H_MM_SS_mmm with any of _ : . , - as separators, e.g. our own sub_0001_00_00_52_766__00_00_53_565.png,
+# original VideoSubFinder 0_00_52_766__0_00_53_565_0123.jpeg, or 00-00-52-766.png
+_TS_RE = re.compile(r"(?<!\d)(\d{1,2})[_:.,-](\d{2})[_:.,-](\d{2})[_:.,-](\d{3})(?!\d)")
 
 
 def parse_image_timing(stem: str) -> tuple[int, int | None] | None:
-    """Return (start_ms, end_ms or None) from a saved image's file stem, or None if it is not one."""
-    m = _NAME_RE.match(stem)
-    if not m:
+    """Return (start_ms, end_ms or None) from the first one or two timestamps in a file stem, or None if it has none."""
+    found = [((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(ms) for h, m, s, ms in _TS_RE.findall(stem)]
+    if not found:
         return None
-    start = _ms(*m.group(1, 2, 3, 4))
-    end = _ms(*m.group(5, 6, 7, 8)) if m.group(5) else None
-    return start, end
+    return found[0], (found[1] if len(found) > 1 else None)
 
 
 def list_timed_images(folder: str | Path) -> list[tuple[Path, int, int]]:
-    """List (path, start_ms, end_ms) for every saved subtitle image in `folder`, sorted by start time."""
+    """List (path, start_ms, end_ms) for every timestamp-named image in `folder`, sorted by time."""
     found: list[tuple[Path, int, int | None]] = []
     for p in Path(folder).iterdir():
         if p.suffix.lower() not in IMAGE_EXTS:

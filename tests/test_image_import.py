@@ -19,7 +19,10 @@ def test_parse_image_timing_reads_old_and_new_names() -> None:
     assert parse_image_timing("sub_0001_00_00_52_766") == (52_766, None)
     assert parse_image_timing("sub_0012_01_02_03_004__01_02_05_500") == (3_723_004, 3_725_500)
     assert parse_image_timing("random_photo") is None
-    assert parse_image_timing("0_00_52_766__0_00_53_565") is None
+    # Original VideoSubFinder RGBImages / other tools' timestamp names
+    assert parse_image_timing("0_00_52_766__0_00_53_565_00000007100012800000000720") == (52_766, 53_565)
+    assert parse_image_timing("00-01-02-003") == (62_003, None)
+    assert parse_image_timing("IMG_20241221_123456") is None
 
 
 def test_list_timed_images_sorts_and_guesses_missing_end(tmp_path: Path) -> None:

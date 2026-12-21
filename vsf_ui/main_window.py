@@ -1053,7 +1053,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Không có ảnh phụ đề",
-                "Thư mục này không có ảnh tên dạng sub_0001_00_00_52_766.png do tool lưu ra.",
+                "Thư mục này không có ảnh nào có mốc thời gian trong tên file, ví dụ "
+                "sub_0001_00_00_52_766.png (tool này) hoặc 0_00_52_766__0_00_53_565_….jpeg (VideoSubFinder gốc).",
             )
             return
         if self.sub_table.rowCount() > 0:
