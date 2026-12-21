@@ -65,6 +65,8 @@ class SubtitleTableWidget(QTableWidget):
         self.btn_jump_latest.setIcon(get_icon("arrow_down", "#FFFFFF", 16, stroke_width=2.3))
         self.btn_jump_latest.setIconSize(QSize(16, 16))
         self.btn_jump_latest.setCursor(Qt.CursorShape.PointingHandCursor)
+        # Hiding a focused button hands focus back to the table, which scrolls to the clicked row and breaks follow
+        self.btn_jump_latest.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_jump_latest.setToolTip("Nhảy xuống dòng phụ đề mới nhất đang tách")
         self.btn_jump_latest.clicked.connect(self.jump_to_latest)
         self.btn_jump_latest.hide()

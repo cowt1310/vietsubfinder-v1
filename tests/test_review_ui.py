@@ -182,6 +182,24 @@ def test_subtitle_table_smart_sticky_auto_scroll() -> None:
         assert sb.value() == prev_val
         assert table.btn_jump_latest.isVisible()
         assert "+9" in table.btn_jump_latest.text()
+
+        # Real mouse clicks: select a row, then press the jump button. The button must not take focus,
+        # or hiding it hands focus back to the table, which scrolls back to the selected row.
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        sb.setValue(3)
+        app.processEvents()
+        cell = table.visualRect(table.model().index(5, table.COL_TEXT)).center()
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=cell)
+        app.processEvents()
+        QTest.mouseClick(table.btn_jump_latest, Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert sb.value() == sb.maximum()
+        for i in range(61, 70):
+            table.add_entry(SubtitleEntry(i + 1, i * 1000, i * 1000 + 800, f"Dòng {i + 1}", 0.95), auto_scroll=True)
+            app.processEvents()
+            assert sb.value() == sb.maximum(), f"Stopped following after real click at row {i + 1}"
     finally:
         table.close()
 
