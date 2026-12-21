@@ -407,3 +407,23 @@ def test_ai_answers_cannot_delete_or_swap_clean_ocr_lines(monkeypatch) -> None:
         ai.AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0),
     )
     assert [e.text for e in rep.entries] == ["Dù phải lấy mạng mình ra đổi", "Là ta", "Nếu người gặp nguy hiểm là huynh"]
+
+
+def test_ai_may_fix_spelling_but_not_reword_clean_lines() -> None:
+    from vsf_core.ai_cleaner import ai_change_is_safe
+
+    allowed = [
+        ("Nế gười gặp nguy hiểm nhuynh", "Nếu người gặp nguy hiểm là huynh"),
+        ("đà ta", "Là ta"),
+        ("Tà đến rồi", "Ta đến rồi"),
+        ("Ta cũng cam lòng", "ta cũng cam lòng."),
+        ("Chắc là có r", "Chắc là có"),
+    ]
+    reworded = [  # Tru Tien 98: AI changed meaning of correctly read lines
+        ("Dù gặp cô lúc nào", "Dù gặp bất cứ lúc nào"),
+        ("tựa cửa sổ ngắm trăng", "tựa cửa ngóng trông trăng"),
+        ("cô tiêu đời", "coi như tiêu đời"),
+    ]
+    assert all(ai_change_is_safe(o, n, False) for o, n in allowed)
+    assert not any(ai_change_is_safe(o, n, False) for o, n in reworded)
+    assert not any(ai_change_is_safe(o, n, False, has_image=True) for o, n in reworded)

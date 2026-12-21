@@ -106,8 +106,37 @@ def ai_change_is_safe(orig_text: str, new_text: str, drop: bool, has_image: bool
         return True
     if drop or not new_text.strip():
         return False
-    new_norm = strip_vietnamese_accents(_AI_NORM_RE.sub("", new_text.lower()))
-    return SequenceMatcher(None, orig_norm, new_norm).ratio() >= 0.5
+    return _only_spelling_fixes(orig_text, new_text)
+
+
+def _ai_words(text: str) -> list[str]:
+    return [w for w in (strip_vietnamese_accents(_AI_NORM_RE.sub("", tok.lower())) for tok in text.split()) if w]
+
+
+def _only_spelling_fixes(orig_text: str, new_text: str) -> bool:
+    """
+    True when `new_text` keeps the meaning of a clean OCR line: casing, accents and punctuation may change,
+    a misread word may be corrected to a look-alike ("gười"->"người", "nhuynh"->"là huynh"), at most one
+    short word may be added, but no real word may vanish or turn into a different one ("cô"->"bất cứ").
+    """
+    old_w, new_w = _ai_words(orig_text), _ai_words(new_text)
+    inserted = 0
+    for op, i1, i2, j1, j2 in SequenceMatcher(None, old_w, new_w, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        old_chunk, new_chunk = "".join(old_w[i1:i2]), "".join(new_w[j1:j2])
+        if op == "insert":
+            inserted += j2 - j1
+            if inserted > 1:
+                return False
+        elif op == "delete":
+            if len(old_chunk) > 1:  # a whole word removed
+                return False
+        elif SequenceMatcher(None, old_chunk, new_chunk).ratio() < 0.75:
+            one_letter_misread = len(old_chunk) == len(new_chunk) and sum(x != y for x, y in zip(old_chunk, new_chunk)) == 1
+            if not one_letter_misread:  # "đà"->"là" is OCR, "cô"->"bất cứ" is rewording
+                return False
+    return True
 
 
 def build_ai_system_prompt(config: AICleanerConfig) -> str:
