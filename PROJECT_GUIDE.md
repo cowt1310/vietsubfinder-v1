@@ -1,0 +1,171 @@
+# Tài Liệu Tổng Quan & Kiến Trúc Dự Án: VideoSubFinder Modern
+
+> **Mục đích tài liệu:** Cung cấp bức tranh toàn diện, chính xác về mục tiêu sản phẩm, kiến trúc mã nguồn, luồng xử lý, hợp đồng bất biến (invariants), hiệu năng thực tế và cách kiểm thử/vận hành của **VideoSubFinder Modern** để bất kỳ mô hình AI hoặc kỹ sư nào đọc xong có thể hiểu đúng và làm việc ngay với codebase.
+
+---
+
+## 1. Tổng Quan Sản Phẩm & Triết Lý Thiết Kế
+
+**VideoSubFinder Modern** (`v2.0.0`) là ứng dụng Desktop (Windows-first, PySide6/Qt6) kèm chế độ CLI không giao diện để **tách phụ đề cứng (Hardsub) từ video xuất thẳng ra file `.SRT`**, tối ưu đặc biệt cho **tiếng Việt đầy đủ dấu** và hỗ trợ đa ngôn ngữ (Trung, Anh, Nhật, Hàn).
+
+### Vấn đề gốc & Cách giải quyết
+- **Hạn chế của VideoSubFinder cổ điển (C++):** Cần build phức tạp, phải xuất hàng ngàn ảnh ra ổ đĩa rồi dùng phần mềm ngoài OCR, dễ mất dấu/sai dấu tiếng Việt, dễ rớt câu ngắn hoặc lệch biên thời gian trên nền phim chuyển động.
+- **Hướng tiếp cận của VideoSubFinder Modern:**
+  1. **Streaming một mạch trên RAM:** Đọc video -> dò biên chữ -> OCR -> lưu JPEG thumbnail gọn (~10–15 KB/dòng) ngay trong RAM -> xuất `.SRT` (chỉ ghi ảnh ra ổ đĩa khi người dùng bật `Lưu kèm ảnh cắt phụ đề` hoặc chọn `images_only`).
+  2. **Không cần CUDA / Visual Studio:** Dùng `onnxruntime-directml` (DirectX 12) chạy được trên cả GPU NVIDIA, AMD lẫn Intel onboard, tự lùi về CPU an toàn.
+  3. **Ưu tiên Recall = 100% (Chống sót thoại):** Thà giữ lại dòng nghi ngờ (để người dùng hoặc AI Vision kiểm tra) còn hơn xóa nhầm câu thoại ngắn (`Ta...`, `Sư phụ`, `250–350ms`).
+  4. **Chống overfit theo từng phim:** Mọi ngưỡng thời gian tính bằng **`ms`** (đọc theo PTS thực / FPS video, tương thích 23.976–60 FPS & VFR), mọi ngưỡng không gian quy đổi theo **`% ROI` / chiều rộng chuẩn hóa** (480p–4K, ROI 1–2 dòng); quy tắc đặc thù thể loại (ví dụ xưng hô cổ trang) hoặc watermark web phim tách thành cấu hình tùy chọn bên ngoài lõi.
+
+---
+
+## 2. Công Nghệ & Môi Trường Thực Thi
+
+- **Ngôn ngữ & Python:** Python `>=3.11,<3.14` (môi trường phát triển tại `d:\VideoSubFinder\.venv\Scripts\python.exe`, CPython 3.12).
+- **Thư viện cốt lõi** ([pyproject.toml](pyproject.toml), [requirements.txt](requirements.txt)):
+  - `PySide6>=6.7.0`: Giao diện Desktop (**Cinema Carbon Studio** dark theme) + `QThread` worker nền.
+  - `opencv-python>=4.9.0` & `numpy>=1.26.0`: Giải mã video, Sobel edge, Ring Buffer, lọc K-Means (`cv2.kmeans`), xử lý ảnh ROI & dựng Contact Sheet JPEG.
+  - `rapidocr>=2.0.0` + `onnxruntime-directml>=1.19.0`: Dò vùng chữ PP-OCR DBNet chạy trên DirectML GPU (hoặc CUDA/CPU) và nhận diện đa ngôn ngữ (PP-OCRv6/v5).
+  - `AsterNet Vietnamese OCR` (`asternet_vi_rec.onnx` + `asternet_vi_vocab.json`): Tự tải 1 lần từ HuggingFace về thư mục `models` của `rapidocr` (hoặc `~/.cache/videosubfinder_modern/models`) để nhận diện tiếng Việt đầy đủ dấu trên `CPUExecutionProvider`.
+  - `requests>=2.31.0`: Gọi REST API trực tiếp tới Google Gemini (`generativelanguage.googleapis.com/v1beta`) và Ollama / OpenAI-compatible endpoints (không cần SDK nặng).
+  - `pytest>=8.0.0`, `pyinstaller>=6.10.0` (`[project.optional-dependencies] dev`).
+
+---
+
+## 3. Cấu Trúc Thư Mục & Trách Nhiệm Từng Module
+
+```text
+d:\VideoSubFinder\
+├── app.py                              # Entry point GUI & CLI (--cli -i video -o out.srt)
+├── run_app.bat                         # Launcher 1-click trên Windows (tự tạo .venv nếu thiếu)
+├── pyproject.toml / requirements.txt   # Khai báo package & dependencies
+├── assets/
+│   ├── app_icon.svg / .png / .ico      # Biểu tượng app gốc Cinema Carbon Studio
+├── vsf_core/                           # Tầng xử lý lõi (không phụ thuộc PySide6)
+│   ├── models.py                       # Dataclass: ROIBox, ScanConfig, CandidateSegment, SubtitleEntry
+│   ├── detector.py                     # Dò phân đoạn chữ + Ring Buffer + AnchorMask tinh chỉnh biên + K-Means
+│   ├── ocr_engine.py                   # RapidOCR DBNet (GPU DirectML) + gom dòng + zoom 1 từ + AsterNet/PP-OCR
+│   ├── vi_recognizer.py                # AsterNet BiLSTM+CTC tiếng Việt trên CPU AVX2
+│   ├── pipeline.py                     # Luồng kết nối detector -> OCR -> Raw<->KMeans fallback -> gom trùng live
+│   ├── cleaner.py                      # Tầng 1 Offline: âm vị học tiếng Việt, watermark, dọn nhiễu, gộp trùng
+│   ├── ai_cleaner.py                   # Tầng 2 AI Text REST (Gemini/Ollama), xoay vòng đa key, lưu settings ngoài repo
+│   ├── vision_cleaner.py               # Tầng 2 Hybrid AI Vision: Contact Sheet ảnh màu đánh số #1..#16
+│   └── exporter.py                     # Đọc/xuất định dạng SubRip (.srt) chuẩn UTF-8
+├── vsf_ui/                             # Tầng giao diện Desktop PySide6
+│   ├── theme.py / icons.py             # Design tokens Cinema Carbon (#09090B) & vector SVG icon kit
+│   ├── main_window.py                  # Cửa sổ chính, ExtractionWorker, Undo stack (15 bước), trim đầu/cuối
+│   ├── video_canvas.py                 # Khung xem video, kéo thả file, hộp ROI 8 điểm nắm kéo/di chuyển
+│   ├── subtitle_table.py               # Bảng phụ đề live, tô vàng độ tự tin thấp, sticky auto-scroll & nút ↓ +N
+│   ├── crop_inspector.py               # Thanh đối chiếu ảnh gốc & sửa nhanh dưới bảng chính (Enter lưu & nhảy tiếp)
+│   ├── review_dialog.py                # Cửa sổ Đối chiếu ảnh toàn tập & xuất báo cáo .HTML nhúng base64
+│   └── cleaner_dialog.py               # Cửa sổ Lọc Rác 2 tầng (Offline + AI Vision/Text), Diff preview, quản lý key
+├── scripts/
+│   ├── build_exe.ps1                   # Đóng gói PyInstaller --onedir vào dist\VideoSubFinderModern\
+│   └── diagnose_clip.py                # CLI truy vết detector -> anchor -> OCR -> cleaner cho đoạn clip bất kỳ
+└── tests/                              # Bộ kiểm thử tự động pytest (hiện 58 test cases)
+    ├── test_detector_generalization.py # Đa FPS (23.976/25/29.97/60), VFR PTS, sub vàng, hộp mờ, fade, cắt A->B
+    ├── test_pipeline.py                # Pipeline E2E, K-Means, 2 dòng bất đối xứng, panning/credits, fallback
+    ├── test_cleaner.py                 # Âm vị học TV, giữ mốc >=250ms, không gộp câu khác từ, Undo UI
+    ├── test_ai_cleaner.py              # Xoay key 429, tự chuyển model 404, retry/fallback 503, settings ngoài repo
+    ├── test_vision_cleaner.py          # Contact sheet JPEG, lọc câu nghi ngờ, hybrid vision & cắt ảnh từ video
+    └── test_review_ui.py               # Xuất HTML QC, inspector sửa nhanh, sticky scroll, dropzone mở video
+```
+
+---
+
+## 4. Kiến Trúc Luồng Xử Lý End-to-End
+
+### A. Tách Hardsub (`vsf_core/detector.py` -> `pipeline.py` -> `ocr_engine.py`)
+1. **Lấy mẫu thô & khử nền động (`iter_subtitle_segments`):**
+   - Đọc **tuần tự** khung hình bằng `cv2.VideoCapture.read()` (tránh nhảy sai keyframe của `cap.set()` khi quét; nếu `start_ms > 0` sẽ `cap.set` lùi `1500ms` để warm-up rồi đếm tuần tự theo PTS tăng đơn điệu), resize vùng ROI về chiều rộng `<= 960px` chuyển xám và đẩy vào **Ring Buffer (`collections.deque`)** giữ cửa sổ ~`4.5 giây` (~8–12 MB RAM).
+   - Theo chu kỳ `sample_fps` (mặc định `15.0`, cho phép `2..video_fps`), tính mặt nạ nét dọc Sobel `|dI/dx| >= 72` (`_compute_fine_stroke_mask_from_gray`) và giao theo thời gian `static_mask = prev_raw_mask & stroke_mask` để triệt tiêu nền chuyển động.
+   - Kiểm tra sự xuất hiện chữ bằng mật độ nét toàn ROI lẫn **mật độ lát cắt ngang theo hàng chữ** (`_peak_horizontal_band_density`, bất biến chiều cao khi ROI để cao `25–30%` cho phụ đề 2 dòng).
+   - Kiểm tra đổi câu (cắt cảnh A -> B, nháy cực tính Sobel trái/phải, biến động vùng tâm chữ `center_ok` để tách câu giữa các chữ tĩnh hai bên góc, hoặc `too_long >= 1400ms`, checkpoint vùng nhiễu `>= 280ms`).
+   - Với mỗi đoạn ứng viên tạo `_PendingSegment` gồm **khung đại diện** (điểm giữa vùng đỉnh nét `>= 65%` năng lượng) và đẩy vào hàng đợi `pending_queue` đợi `lookahead_ms` (~`320ms`).
+2. **Tinh chỉnh biên từng khung bằng Anchor Mask (`_extract_anchor_mask` + `_refine_segment_bounds`):**
+   - Từ `anchor_gray` (+ `raw_crop_bgr`), tách lõi chữ + vành viền bao quanh (`_AnchorMask`) qua 3 nhánh tổng quát theo thứ tự ưu tiên:
+     - *Path 1a:* Chữ sáng (`gray >= 195`) có viền tối / nền tối (`gray <= 115`), lọc thành phần bám biên ROI (`_strip_border_components`) và gom theo hàng chữ (`>= 2` thân chữ/hàng để giữ cả câu 1–2 chữ lẫn đủ cả 2 dòng của phụ đề 2 dòng).
+     - *Path 1b:* Chữ màu bão hòa (vàng/hổ phách/lục lam...) có kênh HSV Value `>= 185`.
+     - *Path 2:* Chữ không viền, chữ tối trên nền sáng hoặc tương phản thấp (`>= 18` đơn vị độ xám so với vành ngoài).
+   - Chấm điểm mọi frame quanh event trong Ring Buffer tại **đúng tọa độ pixel của `anchor_mask`** (`contrast_ratio`, `NCC`, `strong_hit`, `fade_hit`). Vì chỉ chấm đúng vị trí nét chữ neo, mọi đốm sáng/áo trắng/rác lệch vị trí ngoài biên (như nhiễu đầu/đuôi câu) không thể kéo giãn `start_ms` / `end_ms`.
+   - Dò ngược từ `anchor_ms` tìm `start_ms` và dò xuôi tìm `end_ms`: bắt qua lỗi nén chớp `< max_glitch_ms` (`55ms`), hỗ trợ mở rộng nhạy fade-in (tối đa `360ms`) / fade-out (tối đa `240ms`) với điều kiện **cường độ tăng/giảm đơn điệu và rớt sạch về nền** ngay sát ngoài biên. Tự động tách gọn biên cắt thẳng A -> B (0 frame trống) và khử đoạn cắt trùng chứa lọt trong đoạn liền trước nếu `anchor_mask` khớp 2 chiều.
+3. **OCR & Cơ chế cứu nghịch bổ sung Raw <-> K-Means (`pipeline.py` & `ocr_engine.py`):**
+   - **Ngôn ngữ `"vi"`:** `RapidOCR` chạy **DBNet** (`use_det=True, use_rec=False`) trên **DirectML GPU** (hoặc CUDA/CPU) để tìm box chữ, gom box theo từng hàng dọc và cụm từ ngang -> cắt từng dòng chuyển vào **`VietnameseLineRecognizer` (AsterNet ONNX)** chạy trên **`CPUExecutionProvider`** (với `prepare_hardsub_line_rgb` chuẩn hóa nền trắng chữ đen và giới hạn chiều rộng `<= 1024px`). Nếu banner rộng mà DBNet bỏ sót chữ 1–2 từ, `_recognize_vietnamese_crop` tự zoom 60% vùng giữa kèm padding dọc tỷ lệ và chạy lại DBNet.
+   - **Fallback bổ sung (`pipeline.py`):** Nếu ảnh chính (Raw hoặc đã qua `apply_kmeans_text_filter`) cho kết quả rỗng hoặc suy giảm (`conf < 0.80`, quá ngắn `<= 2` ký tự, hoặc điểm sạch tiếng Việt `< 0.65`) — và khi dùng Raw thấy có dấu hiệu viền chữ `_has_outlined_subtitle_signature` — pipeline tự chạy thử bản ảnh còn lại (`KMeans <-> Raw`), chấm điểm `_ocr_quality_score` để giữ bản sạch hơn.
+   - **Lưu cache & Gộp trùng trực tuyến:** Mã hóa ảnh màu gốc `raw_crop_bgr` thành JPEG bytes (`crop_jpeg`) giữ trong `SubtitleEntry` trên RAM; nếu đoạn kế tiếp cách `<= merge_gap_ms` (`450ms`) và `are_texts_equivalent` khớp nhau (không gộp 2 câu sạch `score >= 0.90` khác nhau cả 1 từ nguyên vẹn), pipeline gộp mốc thời gian và giữ bản OCR tốt hơn.
+
+### B. Làm Sạch & AI Vision / Text (`cleaner.py`, `ai_cleaner.py`, `vision_cleaner.py`)
+1. **Tầng 1 — Offline (`clean_subtitles_offline`):**
+   - Cắt dòng chứa từ khóa watermark (`DEFAULT_WATERMARK_KEYWORDS`: chỉ gồm cụm phổ thông, domain riêng do người dùng nhập).
+   - Chấm điểm âm vị học tiếng Việt (`vietnamese_cleanliness_score`: ghép vần `_VI_SYLLABLE_RE`, lỗi nguyên âm bất khả thi `_BAD_VI_VOWEL_RE`, lẫn hoa/thường nội bộ `_has_internal_mixed_case`, vẫn bảo toàn từ tiếng Việt bị dính khoảng trắng `_is_glued_vietnamese_word` và từ mượn ASCII `len >= 2` để gửi sang AI tách từ).
+   - **Quy tắc chống xóa nhầm (`min_preserve_gibberish_ms = 250`):** Chỉ xóa cứng watermark và nhiễu siêu ngắn **`< 250ms`**; mọi đoạn `>= 250ms` đọc ra nhiễu đều được **giữ nguyên mốc thời gian** và gắn ghi chú `"Nghi ngờ lỗi OCR..."` (hiển thị nhãn hổ phách `Nghi ngờ (giữ)` trong [cleaner_dialog.py](vsf_ui/cleaner_dialog.py)) để soát tay hoặc cứu bằng AI Vision.
+   - Gộp các dòng trùng lặp không phân biệt dấu gần nhau (`max_merge_gap_ms = 1500`).
+2. **Tầng 2 — AI (`ai_cleaner.py` & `vision_cleaner.py`):**
+   - **3 chế độ:** `hybrid` (mặc định — chỉ gửi ảnh cho câu nghi ngờ theo `is_suspect_for_vision`, phần còn lại gửi batch text nhẹ nếu bật), `vision_all` (100% ảnh), `text_only`.
+   - **Contact Sheet (`build_contact_sheet_jpeg`):** Ghép tối đa 16 dải ảnh màu gốc (`target_width=960px`) thành 1 ảnh dọc có cột số thứ tự màu vàng (`#1..#16`) và vạch chia xanh dương `3px`, ép AI trả về JSON theo đúng `id` — giữ **100% `start_ms` / `end_ms` gốc**. Nếu nhập `.SRT` ngoài không có `crop_jpeg`, `extract_missing_crops_from_video` tự seek video tại điểm giữa từng câu để cắt ảnh.
+   - **Prompt theo hồ sơ phim (`AI_STYLE_PROFILES`):** Mặc định `"general"` (trung tính cho mọi thể loại); hồ sơ `"historical"` bổ sung quy tắc phân biệt ngôi `"ngươi/người"`. Cộng thêm `custom_instructions` tùy biến theo phim.
+   - **Độ bền API:** Tự xoay vòng đa API key khi HTTP `429`/`403`/`503`, tự nhận diện lỗi quota limit=0, tự chuyển model khi Google trả `404` kèm gợi ý model mới (`_extract_gemini_recommended_model`), backoff có thể hủy khi `503` quá tải.
+
+---
+
+## 5. Phân Chia CPU vs GPU (Lý Do Kỹ Thuật Cần Biết)
+
+| Thành phần | Thiết bị thực thi | Ghi chú kỹ thuật |
+| :--- | :--- | :--- |
+| Decode Video, Sobel, Ring Buffer, `anchor_mask`, K-Means | **CPU** (OpenCV + NumPy) | Xử lý tuần tự + rẽ nhánh logic cao -> chạy CPU ổn định và chính xác PTS. |
+| **PP-OCR DBNet** (`text_det` khoanh vùng chữ) | **GPU DirectML** (`DmlExecutionProvider`, fallback CUDA/CPU) | Nhanh gấp **~3.9 lần CPU** trên máy test (`179.6 ms/crop` vs `694.5 ms/crop`). GPU chỉ sáng tải theo từng nhịp khi có segment gửi vào OCR. |
+| **AsterNet Tiếng Việt** (`vi_recognizer.py`) | **CPU** (`CPUExecutionProvider` AVX2) | BiLSTM chiều rộng thay đổi `T` biên dịch shader trên DirectML rất chậm; CPU AVX2 chỉ mất ~23 ms/dòng. |
+
+---
+
+## 6. Hợp Đồng Bất Biến (Invariants) Khi Sửa Code
+
+1. **Recall = 100% là ưu tiên số 1:** Không nâng ngưỡng mật độ `detector` chia theo toàn bộ chiều cao ROI (sẽ làm rớt chữ ngắn 1–2 chữ khi ROI cao cho phụ đề 2 dòng); không xóa cứng ở `cleaner` các đoạn `>= 250ms` chỉ vì chuỗi OCR xấu.
+2. **Bảo toàn timestamp tuyệt đối ở tầng AI:** Cả `proofread_subtitles_with_ai` lẫn `proofread_subtitles_with_hybrid_vision` tuyệt đối không được phép sửa hoặc phát sinh mới `start_ms` / `end_ms` (chỉ sửa `text` hoặc đặt `drop` theo đúng `id`).
+3. **Tổng quát đa phim:** Không đưa tên phim, tên nhân vật, domain fansub cụ thể hay hằng số cứng theo độ phân giải/FPS vào lõi (`detector.py`, `cleaner.py`, `ai_cleaner.py`, `vision_cleaner.py`).
+4. **Bảo mật API Key:** Key và cấu hình riêng tư **chỉ lưu tại `%APPDATA%\VideoSubFinderModern\settings.json`** (`get_user_settings_path()`), không bao giờ ghi hay log vào repo Git.
+5. **Tương thích đường dẫn Windows Unicode & Qt Offscreen:** Ghi ảnh dùng `cv2.imencode(".png", ...) + Path.write_bytes()` (tránh lỗi `cv2.imwrite` với dấu tiếng Việt trên Windows); test UI luôn hỗ trợ `QT_QPA_PLATFORM=offscreen`.
+
+---
+
+## 7. Hiệu Năng Đo Thực Tế & Điểm Nghẽn Hiện Tại (Cơ Hội Tối Ưu)
+
+Số liệu đo thực tế trên video test 25 FPS (19 phút 40 giây, `29.525 frames`, `168` câu chuẩn, GPU DirectML bật, `KMeans=False`):
+- **Độ chính xác định vị biên (`detector`):**
+  - Detector Recall: **`168 / 168` (`100.0%`)** ở cả `8 FPS` và `15 FPS` (`0` câu rớt ở detector, giữ `7/7` câu 2 dòng nguyên vẹn).
+  - Sai số biên so với chuẩn trên toàn tập (`15 FPS`, `n=164` khớp): **`|dS|` median = `0 ms`, P95 = `0 ms`, `99.4% <= 40 ms`, `max = 160 ms`**; **`|dE|` median = `1 ms`, P95 = `1 ms`, `98.2% <= 40 ms`, `99.4% <= 120 ms`**.
+  - Recall sau OCR: **`166/168` (`98.81%`)** ở 8 FPS và **`164/168` (`97.62%`)** ở 15 FPS (toàn bộ `2–4` câu rớt xảy ra ở DBNet/OCR thô trả rỗng `""` dù `detector` đã cắt đúng mốc `0 ms`).
+- **Tốc độ & Nút thắt hiệu năng (đo trên đoạn thoại dày 60 giây = `1.500` frame @ `15 FPS`):**
+  - Tổng chạy toàn tập 19p40s: **`~914–940 giây` (~15.5 phút, ~`31–32 video-FPS`)**. (Với phim 30 phút 800 dòng thoại dày, ước tính thực tế khoảng ~20–25 phút tắt KMeans / ~28–38 phút bật KMeans).
+  - Trên đoạn 60 giây (`31.08s` với `KMeans=False`, `43.42s` với `KMeans=True`):
+    - **Decode + Ring Buffer + `anchor_mask` (`detector`):** chỉ tốn **`8.41s`** (`~27%` tổng thời gian, ~`178 video-FPS`).
+    - **OCR + Fallback Raw<->KMeans (`pipeline` / `ocr_engine`):** tốn **`22.67s`** (`~73%` tổng thời gian khi tắt KMeans) và **`35.01s`** khi bật KMeans.
+  - **Nguyên nhân nút thắt:** Để giữ Recall 100%, `unstable_checkpoint_ms=280ms` cắt nhiều segment ứng viên ở nền chuyển động/nhiễu (ví dụ `94 segments` cho `37` câu thật trong 1 phút, `2.130 segments` cho `168` câu cả tập), khiến DBNet phải chạy thừa hàng nghìn lượt và kích hoạt fallback OCR lần 2 quá nhiều.
+  - **Hướng tối ưu gợi ý nếu phát triển tiếp:**
+    1. Chống gọi OCR lặp giữa các segment liền kề có `anchor_mask` tương đồng cao ngay trước khi vào `recognize_crop` (giữ nguyên toàn bộ timestamp để gộp biên mà không phải chạy DBNet lặp).
+    2. Lọc nhanh segment thuần nhiễu nền không có bất kỳ cụm nét chữ rõ (`_extract_anchor_mask is None` ở vùng phi văn bản) hoặc cứu trước 1 bước khi `OCR == ""` mà `anchor_mask` có độ tương phản cao (`#62/#67`).
+
+---
+
+## 8. Các Lệnh Vận Hành, Kiểm Thử & Chẩn Đoán
+
+*(Môi trường Windows PowerShell 5.1 — dùng `;` thay cho `&&`)*
+
+```powershell
+# 1. Mở giao diện Desktop
+d:\VideoSubFinder\.venv\Scripts\python.exe d:\VideoSubFinder\app.py
+# Hoặc nhấp đúp: run_app.bat
+
+# 2. Chạy chế độ dòng lệnh không giao diện
+d:\VideoSubFinder\.venv\Scripts\python.exe d:\VideoSubFinder\app.py --cli -i "video.mp4" -o "out.srt" --lang vi --fps 15
+
+# 3. Chạy toàn bộ test tự động (hiện tại: 58/58 passed)
+d:\VideoSubFinder\.venv\Scripts\python.exe -m pytest d:\VideoSubFinder\tests -v
+
+# 4. Chẩn đoán từng frame cho 1 đoạn video bị sót sub hoặc lệch timing bất kỳ
+d:\VideoSubFinder\.venv\Scripts\python.exe d:\VideoSubFinder\scripts\diagnose_clip.py --video "video.mp4" --start 06:26 --end 06:32 --srt "ref.srt"
+# Tùy chọn thêm: --roi 0.05,0.70,0.95,0.95 --sample-fps 15 --kmeans --no-ocr --skip-trace
+
+# 5. Đóng gói bản chạy độc lập .exe (PyInstaller)
+powershell -ExecutionPolicy Bypass -File d:\VideoSubFinder\scripts\build_exe.ps1
+```
+

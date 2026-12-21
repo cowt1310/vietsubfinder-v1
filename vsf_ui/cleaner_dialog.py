@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from vsf_core.ai_cleaner import (
+    AI_STYLE_PROFILES,
     DEFAULT_GEMINI_MODELS,
     AICleanerConfig,
     list_available_models,
@@ -353,6 +354,17 @@ class SubtitleCleanerDialog(QDialog):
         ai_grid.addWidget(lbl_mode, 3, 0)
         ai_grid.addWidget(self.combo_ai_mode, 3, 1, 1, 2)
 
+        lbl_profile = QLabel("Hồ sơ phim")
+        lbl_profile.setObjectName("MutedLabel")
+        self.combo_style_profile = QComboBox()
+        for prof_key, (prof_label, _) in AI_STYLE_PROFILES.items():
+            self.combo_style_profile.addItem(prof_label, prof_key)
+        self.combo_style_profile.setToolTip(
+            "Chọn 'Phổ thông' cho mọi phim thông thường, hoặc 'Cổ trang / Tiên hiệp' khi muốn kiểm tra xưng hô ngươi/người."
+        )
+        ai_grid.addWidget(lbl_profile, 4, 0)
+        ai_grid.addWidget(self.combo_style_profile, 4, 1, 1, 2)
+
         ai_layout.addLayout(ai_grid)
 
         key_header = QHBoxLayout()
@@ -529,6 +541,7 @@ class SubtitleCleanerDialog(QDialog):
             self.combo_provider,
             self.btn_fetch_models,
             self.combo_ai_mode,
+            self.combo_style_profile,
             self.btn_toggle_keys,
             self.chk_pre_offline,
             self.chk_polish_text,
@@ -572,6 +585,10 @@ class SubtitleCleanerDialog(QDialog):
         m_idx = self.combo_ai_mode.findData(ai_mode)
         if m_idx >= 0:
             self.combo_ai_mode.setCurrentIndex(m_idx)
+        style_profile = str(data.get("style_profile", "general"))
+        p_idx = self.combo_style_profile.findData(style_profile)
+        if p_idx >= 0:
+            self.combo_style_profile.setCurrentIndex(p_idx)
         if isinstance(data.get("polish_rest_with_text"), bool):
             self.chk_polish_text.setChecked(bool(data["polish_rest_with_text"]))
 
@@ -592,6 +609,7 @@ class SubtitleCleanerDialog(QDialog):
                 "base_url": self.txt_base_url.text().strip(),
                 "model": self.combo_model.currentText().strip(),
                 "ai_mode": str(self.combo_ai_mode.currentData()),
+                "style_profile": str(self.combo_style_profile.currentData() or "general"),
                 "polish_rest_with_text": bool(self.chk_polish_text.isChecked()),
                 "api_keys_text": self._stored_keys_raw,
                 "watermark_keywords": wm_list,
@@ -686,6 +704,7 @@ class SubtitleCleanerDialog(QDialog):
             model=self.combo_model.currentText().strip() or DEFAULT_GEMINI_MODELS[0],
             base_url=self.txt_base_url.text().strip() or "http://localhost:11434/v1",
             language_hint=self._language_hint,
+            style_profile=str(self.combo_style_profile.currentData() or "general"),
         )
 
     def on_run_offline(self) -> None:

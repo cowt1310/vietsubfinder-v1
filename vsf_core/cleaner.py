@@ -9,12 +9,12 @@ import unicodedata
 
 from vsf_core.models import SubtitleEntry
 
+# Generic fansub/watermark phrases only; site-specific domains belong in user-editable CleanOptions/settings
 DEFAULT_WATERMARK_KEYWORDS: tuple[str, ...] = (
-    "hhpanda.me",
-    "hhpanda.st",
     "vietsub bởi",
     "vietsub duy nhất",
     "subteam",
+    "xem phim tại",
 )
 
 

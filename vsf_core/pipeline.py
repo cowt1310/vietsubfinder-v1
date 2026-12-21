@@ -119,9 +119,9 @@ def _ocr_quality_score(text: str, conf: float, language: str) -> float:
 
 def _has_outlined_subtitle_signature(bgr_crop: np.ndarray) -> bool:
     """
-    Height-invariant check (~0.1ms): bright white glyph core directly bordered by a dark
-    outline in the center band. Uses absolute stroke pixel counts so tiny 1-2 word cues
-    ('Ta...', 'Sư phụ') trigger K-Means rescue even inside tall 25-30% 2-line ROIs!
+    Scale- and height-invariant check (~0.1ms): bright white or saturated colored glyph core
+    directly bordered by a dark outline/box in the center band. Normalized to <=960px width
+    and single-row area so 480p/720p/1080p/4K and tall 2-line ROIs behave consistently.
     """
     if bgr_crop is None or bgr_crop.size == 0:
         return False
@@ -129,16 +129,24 @@ def _has_outlined_subtitle_signature(bgr_crop: np.ndarray) -> bool:
     band = bgr_crop[int(0.08 * h) : int(0.94 * h), int(0.15 * w) : int(0.85 * w)]
     if band.size == 0:
         return False
+    bh, bw = band.shape[:2]
+    if bw > 960:
+        scale = 960.0 / float(bw)
+        band = cv2.resize(band, (960, max(12, int(round(bh * scale)))), interpolation=cv2.INTER_AREA)
+        bh, bw = band.shape[:2]
     gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
-    bright = (gray >= 220).astype(np.uint8)
+    v_chan = np.max(band, axis=2)
+    bright = ((gray >= 210) | (v_chan >= 215)).astype(np.uint8)
+    row_area = float(bw * max(12, int(round(bw * 0.065))))
+    min_px = max(18, int(round(0.0014 * row_area)))
     bright_px = int(np.count_nonzero(bright))
     bright_ratio = float(bright_px) / float(gray.size)
-    if bright_px < 55 or bright_ratio > 0.45:
+    if bright_px < min_px or bright_ratio > 0.45:
         return False
-    dark = gray <= 70
+    dark = gray <= 95
     ring = cv2.dilate(bright, np.ones((5, 5), np.uint8)) > 0
     contact_px = int(np.count_nonzero(ring & dark))
-    return contact_px >= 45
+    return contact_px >= max(15, int(round(0.0011 * row_area)))
 
 
 def run_extraction_pipeline(

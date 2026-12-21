@@ -53,11 +53,12 @@ def test_clean_surface_noise_strips_stray_artifacts() -> None:
 
 def test_offline_cleaner_strips_watermark_subline_without_losing_valid_line() -> None:
     entries = [
-        SubtitleEntry(1, 11200, 14680, "Tập 238\n[Vietsub bởi HHPANDA.ME]", 0.95),
-        SubtitleEntry(2, 15000, 16000, "[Vietsub bởi HHPANDA.ME]", 0.92),
-        SubtitleEntry(3, 16500, 17500, "Xem tại HHPANDA.ST", 0.90),
+        SubtitleEntry(1, 11200, 14680, "Tập 238\n[Vietsub bởi DemoSite]", 0.95),
+        SubtitleEntry(2, 15000, 16000, "[Vietsub bởi DemoSite]", 0.92),
+        SubtitleEntry(3, 16500, 17500, "Xem tại CUSTOMSITE.TV", 0.90),
     ]
-    report = clean_subtitles_offline(entries, CleanOptions())
+    opts = CleanOptions(watermark_keywords=["vietsub bởi", "customsite.tv"])
+    report = clean_subtitles_offline(entries, opts)
     assert len(report.entries) == 1
     assert report.entries[0].text == "Tập 238"
     assert report.removed_count == 2
