@@ -123,7 +123,7 @@ def test_ai_text_pass_never_drops_rows_without_text(monkeypatch) -> None:
         lambda payload, *a, **k: [{"id": p["id"], "text": "", "drop": True} for p in payload],
     )
     rep = ai.proofread_subtitles_with_ai(
-        [SubtitleEntry(1, 1_000, 2_000, "", 0.0, b"jpg"), SubtitleEntry(2, 3_000, 4_000, "rác", 0.2)],
+        [SubtitleEntry(1, 1_000, 2_000, "", 0.0, b"jpg"), SubtitleEntry(2, 3_000, 4_000, "#%@~", 0.2)],
         ai.AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0),
     )
     assert [(e.start_ms, e.text) for e in rep.entries] == [(1_000, "")]

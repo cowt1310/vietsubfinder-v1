@@ -14,11 +14,12 @@ import json
 import os
 from pathlib import Path
 import re
+from difflib import SequenceMatcher
 import time
 from typing import Any, Callable
 import requests
 
-from vsf_core.cleaner import CleanChange, CleanReport
+from vsf_core.cleaner import CleanChange, CleanReport, strip_vietnamese_accents, vietnamese_cleanliness_score
 from vsf_core.models import SubtitleEntry
 
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
@@ -83,6 +84,30 @@ class AICleanerConfig:
     max_transient_retries: int = 4
     retry_delay_sec: float = 2.0
     inter_batch_delay_sec: float = 0.8
+
+
+_AI_NORM_RE = re.compile(r"[\W_]+", flags=re.UNICODE)
+# Generic credit/watermark hints (no site names): "vietsub", "subteam", or a domain such as "xyz.me"
+_WATERMARK_HINT_RE = re.compile(r"(?i)vietsub|subteam|\b[a-z0-9-]+\.(?:me|com|net|org|tv|vn|cc|xyz|top|info)\b")
+
+
+def ai_change_is_safe(orig_text: str, new_text: str, drop: bool, has_image: bool = False) -> bool:
+    """
+    Recall guard for AI answers: a line the OCR read cleanly may not be deleted, nor swapped for an
+    unrelated sentence (an AI that shifts ids puts a neighbour's text on the wrong timestamp).
+    Garbage OCR, credit/watermark lines and, when the AI saw the picture, tiny 1-3 letter cues stay free to fix.
+    """
+    orig_norm = strip_vietnamese_accents(_AI_NORM_RE.sub("", orig_text.lower()))
+    if not orig_norm or vietnamese_cleanliness_score(orig_text) < 0.65:
+        return True
+    if _WATERMARK_HINT_RE.search(orig_text):
+        return True
+    if has_image and len(orig_norm) < 4:
+        return True
+    if drop or not new_text.strip():
+        return False
+    new_norm = strip_vietnamese_accents(_AI_NORM_RE.sub("", new_text.lower()))
+    return SequenceMatcher(None, orig_norm, new_norm).ratio() >= 0.5
 
 
 def build_ai_system_prompt(config: AICleanerConfig) -> str:
@@ -629,6 +654,16 @@ def proofread_subtitles_with_ai(
 
                 drop_flag = bool(ai_obj.get("drop", False))
                 new_text = str(ai_obj.get("text", "")).strip()
+                if not ai_change_is_safe(orig.text, new_text, drop_flag):
+                    out_entries.append(
+                        SubtitleEntry(
+                            len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence, orig.crop_jpeg
+                        )
+                    )
+                    changes.append(
+                        CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, orig.text, "Giữ nguyên (AI định xóa/đổi câu đọc rõ)")
+                    )
+                    continue
                 if drop_flag or not new_text:
                     removed_count += 1
                     changes.append(

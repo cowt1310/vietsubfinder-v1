@@ -24,6 +24,7 @@ from vsf_core.ai_cleaner import (
     _call_gemini_batch,
     _call_openai_compat_batch,
     _cancellable_sleep,
+    ai_change_is_safe,
     proofread_subtitles_with_ai,
 )
 from vsf_core.cleaner import CleanChange, CleanReport, vietnamese_cleanliness_score
@@ -374,6 +375,9 @@ def proofread_subtitles_with_hybrid_vision(
                         continue
                     drop_flag = bool(ai_obj.get("drop", False))
                     new_text = str(ai_obj.get("text", "")).strip()
+                    orig_text = entries[orig_idx].text
+                    if not ai_change_is_safe(orig_text, new_text, drop_flag, has_image=True):
+                        new_text, drop_flag = orig_text, False  # keep the clean OCR line as-is
                     vision_decisions[orig_idx] = (new_text, drop_flag or not new_text)
 
         except FatalAIConfigError as exc:

@@ -384,3 +384,26 @@ def test_list_available_models_sends_key_in_header() -> None:
     kwargs = mock_get.call_args.kwargs
     assert kwargs["headers"]["x-goog-api-key"] == "AIzaListKey"
     assert "key" not in kwargs.get("params", {})
+
+
+def test_ai_answers_cannot_delete_or_swap_clean_ocr_lines(monkeypatch) -> None:
+    """Tru Tien 98 regression: AI dropped 'Dù phải lấy mạng mình ra đổi' and put the next line 'Đừng sợ' on 'Là ta'."""
+    import vsf_core.ai_cleaner as ai
+    from vsf_core.models import SubtitleEntry
+
+    answers = {
+        1: {"text": "", "drop": True},  # clean line -> must stay
+        2: {"text": "Đừng sợ", "drop": False},  # unrelated text (id shift) -> must stay "Là ta"
+        3: {"text": "Nếu người gặp nguy hiểm là huynh", "drop": False},  # real fix -> applied
+        4: {"text": "", "drop": True},  # OCR garbage -> dropped
+        5: {"text": "", "drop": True},  # watermark -> dropped
+    }
+    monkeypatch.setattr(
+        ai, "_call_gemini_batch", lambda payload, *a, **k: [{"id": p["id"], **answers[p["id"]]} for p in payload]
+    )
+    texts = ["Dù phải lấy mạng mình ra đổi", "Là ta", "Nế gười gặp nguy hiểm nhuynh", "p22", "[Vietsub bởi HHPANDA.ME]"]
+    rep = ai.proofread_subtitles_with_ai(
+        [SubtitleEntry(i + 1, i * 2000, i * 2000 + 1000, t, 0.9) for i, t in enumerate(texts)],
+        ai.AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0),
+    )
+    assert [e.text for e in rep.entries] == ["Dù phải lấy mạng mình ra đổi", "Là ta", "Nếu người gặp nguy hiểm là huynh"]
