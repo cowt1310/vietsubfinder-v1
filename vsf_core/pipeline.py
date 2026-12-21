@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from difflib import SequenceMatcher
 from pathlib import Path
+import queue
 import re
-from typing import Callable
+import threading
+from typing import Callable, Iterator
 import cv2
 import numpy as np
 
@@ -21,7 +23,8 @@ _NORM_RE = re.compile(r"[\s\W_]+", flags=re.UNICODE)
 
 def _save_image_unicode_safe(img_path: Path, bgr_img) -> None:
     """Write BGR numpy image to disk safely even when Windows path has Vietnamese/CJK Unicode."""
-    ok, encoded = cv2.imencode(".png", bgr_img)
+    # JPEG q90 is ~7x smaller than PNG for colour subtitle crops (~42 KB vs ~295 KB) and still OCRs fine
+    ok, encoded = cv2.imencode(".jpg", bgr_img, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if ok:
         img_path.write_bytes(encoded.tobytes())
 
@@ -149,6 +152,44 @@ def _has_outlined_subtitle_signature(bgr_crop: np.ndarray) -> bool:
     return contact_px >= max(15, int(round(0.0011 * row_area)))
 
 
+def _iter_in_background(source: Iterator, stop: threading.Event, maxsize: int = 32) -> Iterator:
+    """
+    Drain `source` on a worker thread so video decode/detection overlaps with OCR on the caller.
+    Order and items are unchanged; an exception in `source` is re-raised here.
+    """
+    buf: queue.Queue = queue.Queue(maxsize=maxsize)
+    done = object()
+
+    def produce() -> None:
+        try:
+            for item in source:
+                while not stop.is_set():
+                    try:
+                        buf.put(item, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+                if stop.is_set():
+                    return
+            buf.put(done)
+        except BaseException as exc:  # forwarded to the consumer
+            buf.put(exc)
+
+    worker = threading.Thread(target=produce, name="vsf-detector", daemon=True)
+    worker.start()
+    try:
+        while True:
+            item = buf.get()
+            if item is done:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        stop.set()
+        worker.join(timeout=5.0)
+
+
 def run_extraction_pipeline(
     video_path: str | Path,
     config: ScanConfig,
@@ -185,12 +226,18 @@ def run_extraction_pipeline(
             pct = min(100.0, max(0.0, (done_ms / max(1, total_ms)) * 100.0))
             on_progress(pct, fps)
 
-    for seg in iter_subtitle_segments(
+    stop_detector = threading.Event()
+
+    def detector_should_cancel() -> bool:
+        return stop_detector.is_set() or bool(should_cancel and should_cancel())
+
+    segments = iter_subtitle_segments(
         video_path=video_path,
         config=config,
         progress_cb=handle_detector_progress,
-        should_cancel=should_cancel,
-    ):
+        should_cancel=detector_should_cancel,
+    )
+    for seg in _iter_in_background(segments, stop_detector):
         if should_cancel and should_cancel():
             break
 
@@ -273,7 +320,7 @@ def run_extraction_pipeline(
                 ts_tag = "__".join(
                     ms_to_srt_timestamp(ms).replace(":", "_").replace(",", "_") for ms in (entry.start_ms, entry.end_ms)
                 )
-                img_file = save_dir / f"sub_{entry.index:04d}_{ts_tag}.png"
+                img_file = save_dir / f"sub_{entry.index:04d}_{ts_tag}.jpg"
                 _save_image_unicode_safe(img_file, seg.frame_crop_bgr)
             if on_entry_added:
                 on_entry_added(entry)

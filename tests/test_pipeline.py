@@ -232,7 +232,7 @@ def test_unicode_vietnamese_path_image_saving(tmp_path: Path) -> None:
         save_images_dir=str(vn_dir),
     )
     entries = run_extraction_pipeline(video_file, cfg)
-    saved_pngs = sorted(vn_dir.glob("*.png"))
+    saved_pngs = sorted(vn_dir.glob("*.jpg"))
     assert len(entries) >= 3
     assert len(saved_pngs) == len(entries)
     assert all(p.stat().st_size > 100 for p in saved_pngs)
@@ -450,3 +450,30 @@ def test_pipeline_complementary_raw_kmeans_fallback_rescues_degraded_ocr(monkeyp
     assert entries[0].text == "Võ thần"
 
 
+
+
+def test_iter_in_background_keeps_order_forwards_errors_and_stops_on_break() -> None:
+    import threading
+
+    from vsf_core.pipeline import _iter_in_background
+
+    assert list(_iter_in_background(iter(range(100)), threading.Event(), maxsize=4)) == list(range(100))
+
+    def boom():
+        yield 1
+        raise RuntimeError("decode failed")
+
+    got = []
+    try:
+        for x in _iter_in_background(boom(), threading.Event()):
+            got.append(x)
+        raise AssertionError("error was swallowed")
+    except RuntimeError as exc:
+        assert str(exc) == "decode failed"
+    assert got == [1]
+
+    stop = threading.Event()
+    for x in _iter_in_background(iter(range(10_000)), stop, maxsize=2):
+        if x == 3:
+            break
+    assert stop.is_set()

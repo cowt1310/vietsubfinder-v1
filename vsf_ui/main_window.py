@@ -1054,7 +1054,7 @@ class MainWindow(QMainWindow):
                 self,
                 "Không có ảnh phụ đề",
                 "Thư mục này không có ảnh nào có mốc thời gian trong tên file, ví dụ "
-                "sub_0001_00_00_52_766.png (tool này) hoặc 0_00_52_766__0_00_53_565_….jpeg (VideoSubFinder gốc).",
+                "sub_0001_00_00_52_766__00_00_53_565.jpg (tool này) hoặc 0_00_52_766__0_00_53_565_….jpeg (VideoSubFinder gốc).",
             )
             return
         if self.sub_table.rowCount() > 0:

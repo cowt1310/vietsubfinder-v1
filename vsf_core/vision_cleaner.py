@@ -9,7 +9,9 @@ Vision models to read the original pixels directly with 100% timestamp preservat
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import threading
 from typing import Any, Callable
 import cv2
 import numpy as np
@@ -294,28 +296,28 @@ def proofread_subtitles_with_hybrid_vision(
     est_text_batches = (prelim_rest_count + t_batch_size - 1) // t_batch_size if prelim_rest_count > 0 else 0
     total_steps = max(1, total_vision_batches + est_text_batches)
 
-    key_cursor = [0]
     active_model = [config.model.strip() or (DEFAULT_GEMINI_MODELS[0] if config.provider == "gemini" else "qwen2.5vl:7b")]
 
     # Map orig_idx -> (new_text, drop_flag, reason_tag)
     vision_decisions: dict[int, tuple[str, bool]] = {}
     fatal_config_error = False
 
-    # 4. Run Contact-Sheet Vision batches
-    for vb_idx in range(total_vision_batches):
-        if should_cancel and should_cancel():
-            warnings.append("Đã dừng AI Vision giữa chừng theo yêu cầu.")
-            break
+    # 4. Run Contact-Sheet Vision batches. Gemini: one worker per API key (each key keeps its own
+    # inter-batch pacing), so 5 keys read ~5 sheets at once. Other providers (often a local
+    # Ollama) stay sequential.
+    n_workers = 1
+    if config.provider == "gemini":
+        n_workers = max(1, min(len(config.api_keys), total_vision_batches))
+    state_lock = threading.Lock()
+    stop_flag = [False]  # set on cancel or fatal config error
+    done_count = [0]
 
-        if vb_idx > 0 and config.provider == "gemini" and config.inter_batch_delay_sec > 0:
-            if _cancellable_sleep(float(config.inter_batch_delay_sec), should_cancel):
-                warnings.append("Đã dừng AI Vision giữa chừng theo yêu cầu.")
-                break
-
+    def _run_sheet(vb_idx: int, key_cursor: list[int]) -> None:
+        nonlocal fatal_config_error
         chunk_indices = vision_indices[vb_idx * v_batch : (vb_idx + 1) * v_batch]
         if progress_cb:
             progress_cb(
-                vb_idx + 1,
+                done_count[0] + 1,
                 total_steps,
                 f"👁 AI Vision đang đọc ảnh ghép {vb_idx + 1}/{total_vision_batches} ({len(chunk_indices)} câu — {active_model[0]})...",
             )
@@ -342,7 +344,7 @@ def proofread_subtitles_with_hybrid_vision(
                     active_model=active_model,
                     notices=warnings,
                     should_cancel=should_cancel,
-                    status_cb=(lambda msg, _s=vb_idx + 1: progress_cb(_s, total_steps, msg)) if progress_cb else None,
+                    status_cb=(lambda msg: progress_cb(done_count[0] + 1, total_steps, msg)) if progress_cb else None,
                     image_jpeg=contact_jpeg,
                     system_prompt=build_vision_system_prompt(config),
                     user_prompt_override=user_prompt,
@@ -365,20 +367,48 @@ def proofread_subtitles_with_hybrid_vision(
                 except (KeyError, TypeError, ValueError):
                     continue
 
-            for local_id, orig_idx in enumerate(chunk_indices, start=1):
-                ai_obj = by_id.get(local_id)
-                if ai_obj is None:
-                    continue
-                drop_flag = bool(ai_obj.get("drop", False))
-                new_text = str(ai_obj.get("text", "")).strip()
-                vision_decisions[orig_idx] = (new_text, drop_flag or not new_text)
+            with state_lock:
+                for local_id, orig_idx in enumerate(chunk_indices, start=1):
+                    ai_obj = by_id.get(local_id)
+                    if ai_obj is None:
+                        continue
+                    drop_flag = bool(ai_obj.get("drop", False))
+                    new_text = str(ai_obj.get("text", "")).strip()
+                    vision_decisions[orig_idx] = (new_text, drop_flag or not new_text)
 
         except FatalAIConfigError as exc:
-            warnings.append(str(exc))
-            fatal_config_error = True
-            break
+            with state_lock:
+                if not fatal_config_error:
+                    warnings.append(str(exc))
+                fatal_config_error = True
+                stop_flag[0] = True
         except Exception as exc:
             warnings.append(f"Ảnh ghép Vision {vb_idx + 1}/{total_vision_batches} giữ nguyên bản gốc do lỗi: {exc}")
+        finally:
+            with state_lock:
+                done_count[0] += 1
+
+    def _worker(worker_idx: int) -> None:
+        # Each worker starts on its own key; _call_gemini_batch still rotates to other keys on 429/403.
+        key_cursor = [worker_idx]
+        for n, vb_idx in enumerate(range(worker_idx, total_vision_batches, n_workers)):
+            if stop_flag[0]:
+                return
+            if should_cancel and should_cancel():
+                stop_flag[0] = True
+                return
+            if n > 0 and config.provider == "gemini" and config.inter_batch_delay_sec > 0:
+                if _cancellable_sleep(float(config.inter_batch_delay_sec), should_cancel):
+                    stop_flag[0] = True
+                    return
+            _run_sheet(vb_idx, key_cursor)
+
+    if total_vision_batches:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for fut in [pool.submit(_worker, w) for w in range(n_workers)]:
+                fut.result()
+        if stop_flag[0] and not fatal_config_error:
+            warnings.append("Đã dừng AI Vision giữa chừng theo yêu cầu.")
 
     # 5. Optional lightweight AI Text polish on remaining cues that Vision didn't already process
     text_decisions: dict[int, tuple[str, bool]] = {}

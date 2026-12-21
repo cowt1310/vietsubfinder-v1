@@ -287,3 +287,45 @@ def test_subtitle_table_preserves_crop_jpeg_and_cleaner_dialog_vision_modes(monk
     finally:
         monkeypatch.setattr(dlg_mod.SubtitleCleanerDialog, "exec", orig_exec)
         win.close()
+
+
+def test_hybrid_vision_reads_sheets_in_parallel_one_worker_per_key() -> None:
+    import threading
+    import time
+
+    entries = [
+        SubtitleEntry(i + 1, i * 2000, i * 2000 + 1500, "Tẫt cảtkọpIệ", confidence=0.50, crop_jpeg=_make_sample_crop_jpeg("X"))
+        for i in range(40)
+    ]  # 40 suspects / 4 per sheet = 10 sheets
+    live = [0]
+    peak = [0]
+    keys_used: list[str] = []
+    lock = threading.Lock()
+
+    def fake_post(url, headers=None, json=None, timeout=None):  # noqa: A002
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+            keys_used.append(headers["x-goog-api-key"])
+        time.sleep(0.05)
+        with lock:
+            live[0] -= 1
+        n = int(json["contents"][0]["parts"][0]["text"].split("đọc chính xác ")[1].split(" ")[0])
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": __import__("json").dumps(
+                [{"id": k, "text": f"Câu {k}", "drop": False} for k in range(1, n + 1)], ensure_ascii=False)}]}}]
+        }
+        return resp
+
+    cfg = AICleanerConfig(provider="gemini", api_keys=[f"AQ.K{i}" for i in range(5)], inter_batch_delay_sec=0.0)
+    with patch("vsf_core.ai_cleaner.requests.post", side_effect=fake_post):
+        report = proofread_subtitles_with_hybrid_vision(
+            entries, cfg, mode="hybrid", polish_rest_with_text=False, vision_batch_size=4
+        )
+
+    assert peak[0] > 1  # sheets ran concurrently
+    assert set(keys_used) == {f"AQ.K{i}" for i in range(5)}  # every key got work
+    assert len(report.entries) == 40  # no cue lost, every sheet applied
+    assert [(e.start_ms, e.end_ms) for e in report.entries] == [(x.start_ms, x.end_ms) for x in entries]
+    assert all(e.text.startswith("Câu ") for e in report.entries)
