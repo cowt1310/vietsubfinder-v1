@@ -617,7 +617,7 @@ def proofread_subtitles_with_ai(
 
             for local_idx, orig in enumerate(batch, start=1):
                 ai_obj = by_id.get(local_idx)
-                if ai_obj is None:
+                if ai_obj is None or not orig.text.strip():
                     # Missing ID from AI output -> safely keep original
                     out_entries.append(
                         SubtitleEntry(

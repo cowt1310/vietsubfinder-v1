@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 
 from vsf_core.detector import VideoMetadata, probe_video
 from vsf_core.exporter import export_srt, parse_srt
+from vsf_core.image_import import list_timed_images, run_image_import
 from vsf_core.models import (
     LANGUAGE_CHOICES,
     ScanConfig,
@@ -76,9 +77,12 @@ class ExtractionWorker(QThread):
     scanCompleted = Signal(int, float, bool)  # total_entries, elapsed_sec, was_cancelled
     scanFailed = Signal(str)
 
-    def __init__(self, video_path: str, config: ScanConfig, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, video_path: str, config: ScanConfig, parent: QWidget | None = None, image_dir: str = ""
+    ) -> None:
         super().__init__(parent)
         self.video_path = video_path
+        self.image_dir = image_dir  # set = OCR saved subtitle images instead of scanning the video
         self.config = config
         self._cancelled = False
 
@@ -100,6 +104,19 @@ class ExtractionWorker(QThread):
 
             if self._cancelled:
                 self.scanCompleted.emit(0, 0.0, True)
+                return
+
+            if self.image_dir:
+                self.statusChanged.emit("Đang nhận diện chữ từ thư mục ảnh phụ đề...")
+                entries = run_image_import(
+                    self.image_dir,
+                    engine,
+                    min_confidence=self.config.min_ocr_confidence,
+                    on_progress=lambda pct, fps: self.progressUpdated.emit(pct, fps),
+                    on_entry_added=lambda entry: self.entryAdded.emit(entry),
+                    should_cancel=self.is_cancelled,
+                )
+                self.scanCompleted.emit(len(entries), time.perf_counter() - t0, self._cancelled)
                 return
 
             self.statusChanged.emit("Đang quét khung hình & nhận diện phụ đề...")
@@ -138,6 +155,7 @@ class MainWindow(QMainWindow):
         self._trim_end_ms: int = 0
         self._worker: ExtractionWorker | None = None
         self._close_after_worker = False
+        self._exported_rows: list[tuple[int, int, str]] = []
         self._last_export_dir: str = ""
         self._undo_stack: list[list[SubtitleEntry]] = []
 
@@ -219,6 +237,14 @@ class MainWindow(QMainWindow):
         self.btn_import_srt.setIconSize(QSize(15, 15))
         self.btn_import_srt.clicked.connect(self.on_import_srt)
 
+        self.btn_import_images = QPushButton(" Nhập ảnh sub")
+        self.btn_import_images.setIcon(get_icon("import_file", "#E4E4E7", 15))
+        self.btn_import_images.setIconSize(QSize(15, 15))
+        self.btn_import_images.setToolTip(
+            "Phương án 2: chọn thư mục ảnh phụ đề do tool đã lưu (…_sub_images) để OCR lại thành phụ đề"
+        )
+        self.btn_import_images.clicked.connect(self.on_import_images)
+
         self.btn_export_srt = QPushButton(" Xuất .SRT")
         self.btn_export_srt.setObjectName("PrimaryBtn")
         self.btn_export_srt.setIcon(get_icon("export_save", "#FFFFFF", 15))
@@ -233,6 +259,7 @@ class MainWindow(QMainWindow):
         top_layout.addWidget(self.lbl_video_info, 1)
         top_layout.addWidget(self.btn_open_video)
         top_layout.addWidget(self.btn_import_srt)
+        top_layout.addWidget(self.btn_import_images)
         top_layout.addWidget(self.btn_export_srt)
         root_layout.addWidget(top_bar)
 
@@ -552,6 +579,7 @@ class MainWindow(QMainWindow):
         for w in (
             self.btn_open_video,
             self.btn_import_srt,
+            self.btn_import_images,
             self.btn_export_srt,
             self.btn_play,
             self.slider_timeline,
@@ -780,7 +808,11 @@ class MainWindow(QMainWindow):
         self.btn_open_video.setEnabled(False)
         self.btn_stop.setEnabled(True)
 
-        self._worker = ExtractionWorker(self._video_meta.path, cfg, self)
+        self._start_worker(ExtractionWorker(self._video_meta.path, cfg, self))
+
+    def _start_worker(self, worker: ExtractionWorker) -> None:
+        self.btn_import_images.setEnabled(False)
+        self._worker = worker
         self._worker.statusChanged.connect(self.lbl_status.setText)
         self._worker.deviceDetected.connect(self._set_device_badge)
         self._worker.progressUpdated.connect(self._on_worker_progress)
@@ -840,6 +872,7 @@ class MainWindow(QMainWindow):
             self._worker = None
         self.btn_start.setEnabled(self._video_meta is not None)
         self.btn_open_video.setEnabled(True)
+        self.btn_import_images.setEnabled(True)
         self.btn_stop.setEnabled(False)
 
     # ------------------------------------------------------------------
@@ -1005,10 +1038,54 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.critical(self, "Lỗi đọc file .SRT", str(exc))
 
+    def on_import_images(self) -> None:
+        if self._worker is not None:
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Chọn thư mục ảnh phụ đề đã lưu (…_sub_images)",
+            str(Path(self._video_meta.path).parent) if self._video_meta else (self._last_export_dir or ""),
+        )
+        if not folder:
+            return
+        count = len(list_timed_images(folder))
+        if count == 0:
+            QMessageBox.warning(
+                self,
+                "Không có ảnh phụ đề",
+                "Thư mục này không có ảnh tên dạng sub_0001_00_00_52_766.png do tool lưu ra.",
+            )
+            return
+        if self.sub_table.rowCount() > 0:
+            ans = QMessageBox.question(
+                self,
+                "Thay thế bảng phụ đề",
+                f"Nhận diện {count} ảnh sẽ thay thế {self.sub_table.rowCount()} dòng đang có trên bảng.\n"
+                f"Bạn vẫn có thể bấm 'Hoàn tác' để lấy lại bảng cũ. Tiếp tục?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                return
+            self._push_undo_snapshot()
+        self.sub_table.clear_entries()
+        self._stop_preview_playback()
+
+        lang_code = str(self.combo_lang.currentData())
+        cfg = ScanConfig(
+            language="vi" if lang_code == "images_only" else lang_code,
+            min_ocr_confidence=float(self.spin_conf.value()),
+            prefer_gpu=self.chk_use_gpu.isChecked(),
+        )
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat("0.0%")
+        self.btn_start.setEnabled(False)
+        self.btn_open_video.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self._start_worker(ExtractionWorker("", cfg, self, image_dir=folder))
+
     def on_export_srt(self) -> None:
         entries = self.sub_table.get_entries()
-        if not entries:
-            QMessageBox.information(self, "Chưa có dữ liệu", "Bảng phụ đề hiện đang trống.")
+        if not any(e.text.strip() for e in entries):
+            QMessageBox.information(self, "Chưa có dữ liệu", "Bảng phụ đề chưa có dòng nào có chữ.")
             return
 
         default_path = "subtitles.srt"
@@ -1028,18 +1105,37 @@ class MainWindow(QMainWindow):
         try:
             out = export_srt(entries, save_path)
             self._last_export_dir = str(out.parent)
-            self.lbl_status.setText(f"Đã lưu thành công {len(entries)} dòng vào: {out}")
+            self._exported_rows = self._table_signature()
+            n_written = sum(1 for e in entries if e.text.strip())
+            self.lbl_status.setText(f"Đã lưu thành công {n_written} dòng vào: {out}")
             ans = QMessageBox.question(
                 self,
                 "Xuất .SRT thành công",
-                f"Đã lưu {len(entries)} dòng phụ đề tại:\n{out}\n\nBạn có muốn mở thư mục chứa file không?",
+                f"Đã lưu {n_written} dòng phụ đề tại:\n{out}\n\nBạn có muốn mở thư mục chứa file không?",
             )
             if ans == QMessageBox.StandardButton.Yes and os.name == "nt":
                 os.startfile(str(out.parent))  # type: ignore[attr-defined]
         except Exception as exc:
             QMessageBox.critical(self, "Lỗi lưu file .SRT", str(exc))
 
+    def _table_signature(self) -> list[tuple[int, int, str]]:
+        return [(e.start_ms, e.end_ms, e.text) for e in self.sub_table.get_entries()]
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if (
+            not self._close_after_worker
+            and self.sub_table.rowCount() > 0
+            and self._table_signature() != self._exported_rows
+        ):
+            ans = QMessageBox.question(
+                self,
+                "Thoát ứng dụng",
+                f"Bảng còn {self.sub_table.rowCount()} dòng phụ đề chưa xuất .SRT (hoặc đã sửa sau khi xuất).\n"
+                f"Thoát bây giờ sẽ mất các dòng này. Vẫn thoát?",
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
         self._stop_preview_playback()
         worker = self._worker
         if worker is not None and worker.isRunning():

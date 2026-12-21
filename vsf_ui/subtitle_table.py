@@ -363,8 +363,7 @@ class SubtitleTableWidget(QTableWidget):
         for row in range(self.rowCount()):
             text_item = self.item(row, self.COL_TEXT)
             txt = text_item.text().strip() if text_item else ""
-            if not txt:
-                continue
+            # Empty rows are kept (images OCR could not read) so Vision/manual typing can fill them; SRT export skips them
             start_ms = self._parse_cell_ms(row, self.COL_START, 0)
             end_ms = self._parse_cell_ms(row, self.COL_END, start_ms + 1500)
             if end_ms <= start_ms:

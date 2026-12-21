@@ -49,6 +49,7 @@ d:\VideoSubFinder\
 │   ├── cleaner.py                      # Tầng 1 Offline: âm vị học tiếng Việt, watermark, dọn nhiễu, gộp trùng
 │   ├── ai_cleaner.py                   # Tầng 2 AI Text REST (Gemini/Ollama), xoay vòng đa key, lưu settings ngoài repo
 │   ├── vision_cleaner.py               # Tầng 2 Hybrid AI Vision: Contact Sheet ảnh màu đánh số #1..#16
+│   ├── image_import.py                 # Phương án 2: OCR thư mục ảnh sub đã lưu (sub_0001_<bắt đầu>__<kết thúc>.png) -> phụ đề
 │   └── exporter.py                     # Đọc/xuất định dạng SubRip (.srt) chuẩn UTF-8
 ├── vsf_ui/                             # Tầng giao diện Desktop PySide6
 │   ├── theme.py / icons.py             # Design tokens Cinema Carbon (#09090B) & vector SVG icon kit

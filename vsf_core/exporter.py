@@ -12,7 +12,7 @@ def format_srt(entries: list[SubtitleEntry]) -> str:
     """Format a list of SubtitleEntry items into standard UTF-8 SRT text."""
     blocks: list[str] = []
     out_idx = 1
-    for item in entries:
+    for item in sorted(entries, key=lambda e: e.start_ms):
         cleaned_text = item.text.strip()
         if not cleaned_text:
             continue

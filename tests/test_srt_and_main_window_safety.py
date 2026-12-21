@@ -113,3 +113,28 @@ def test_close_never_destroys_running_scan_thread(monkeypatch: pytest.MonkeyPatc
     finally:
         release.set()
         win.deleteLater()
+
+
+def test_close_asks_before_losing_unexported_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    _app = QApplication.instance() or QApplication([])
+    win = MainWindow()
+    try:
+        win.sub_table.replace_entries([SubtitleEntry(1, 1000, 2000, "Chưa xuất")])
+        asked: list[int] = []
+
+        def _answer_no(*_a, **_k):
+            asked.append(1)
+            return QMessageBox.StandardButton.No
+
+        monkeypatch.setattr(mw_mod.QMessageBox, "question", _answer_no)
+        ev = QCloseEvent()
+        win.closeEvent(ev)
+        assert asked and not ev.isAccepted()  # user said No -> table kept
+
+        win._exported_rows = win._table_signature()  # same rows as last export -> no question
+        asked.clear()
+        ev2 = QCloseEvent()
+        win.closeEvent(ev2)
+        assert not asked and ev2.isAccepted()
+    finally:
+        win.deleteLater()

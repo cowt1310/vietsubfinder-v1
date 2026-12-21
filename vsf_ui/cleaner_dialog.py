@@ -898,7 +898,8 @@ class SubtitleCleanerDialog(QDialog):
             before_item = QTableWidgetItem(ch.before_text)
             before_item.setForeground(QColor("#A1A1AA") if ch.action != "keep" else QColor("#D4D4D8"))
 
-            after_item = QTableWidgetItem(ch.after_text if ch.after_text else "— Đã xóa —")
+            empty_label = "— Đã xóa —" if ch.action == "removed" else "— Trống (chờ đọc ảnh) —"
+            after_item = QTableWidgetItem(ch.after_text if ch.after_text else empty_label)
             if ch.action == "removed":
                 after_item.setForeground(QColor("#52525B"))
             elif ch.action in ("edited", "merged"):

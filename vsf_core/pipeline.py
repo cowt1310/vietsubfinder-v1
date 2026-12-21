@@ -270,7 +270,9 @@ def run_extraction_pipeline(
             )
             results.append(entry)
             if save_dir is not None:
-                ts_tag = ms_to_srt_timestamp(entry.start_ms).replace(":", "_").replace(",", "_")
+                ts_tag = "__".join(
+                    ms_to_srt_timestamp(ms).replace(":", "_").replace(",", "_") for ms in (entry.start_ms, entry.end_ms)
+                )
                 img_file = save_dir / f"sub_{entry.index:04d}_{ts_tag}.png"
                 _save_image_unicode_safe(img_file, seg.frame_crop_bgr)
             if on_entry_added:

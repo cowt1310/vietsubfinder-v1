@@ -353,7 +353,8 @@ def clean_subtitles_offline(
 
         if opts.remove_watermarks and opts.watermark_keywords:
             text = _strip_watermark_lines(text, opts.watermark_keywords)
-            if not text:
+            # Rows OCR could not read (empty text) are not watermarks: keep them for Vision / manual typing
+            if not text and orig_text.strip():
                 removed_count += 1
                 changes.append(
                     CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", "Watermark")

@@ -424,8 +424,6 @@ class SubtitleReviewDialog(QDialog):
             if self._deleted_flags[r]:
                 continue
             txt = self._editors[r].toPlainText().strip()
-            if not txt:
-                continue
             out.append(
                 SubtitleEntry(
                     index=len(out) + 1,
