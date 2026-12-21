@@ -450,6 +450,25 @@ def test_pipeline_complementary_raw_kmeans_fallback_rescues_degraded_ocr(monkeyp
     assert entries[0].text == "Võ thần"
 
 
+def test_pipeline_retries_other_frames_of_cue_when_main_frame_reads_garbage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Regression (Tập 4 'Điện hạ'): main frame read '/p RT' while a neighbouring frame of the same cue read cleanly."""
+    from vsf_core.models import CandidateSegment
+    import vsf_core.pipeline as pipe_mod
+
+    main = np.zeros((60, 400, 3), dtype=np.uint8)
+    good = np.full((60, 400, 3), 7, dtype=np.uint8)
+    seg = CandidateSegment(start_ms=0, end_ms=450, frame_crop_bgr=main, raw_crop_bgr=main, alt_raw_crops=[good])
+    monkeypatch.setattr(pipe_mod, "iter_subtitle_segments", lambda **_kw: iter([seg]))
+
+    class _FakeOCR:
+        def recognize_crop(self, img, min_confidence=0.45):
+            return ("Điện hạ", 0.99) if int(img[0, 0, 0]) == 7 else ("/p RT", 0.83)
+
+    cfg = ScanConfig(language="vi", use_kmeans_filter=False)
+    entries = run_extraction_pipeline(tmp_path / "dummy.mp4", cfg, ocr_engine=_FakeOCR())  # type: ignore[arg-type]
+    assert [e.text for e in entries] == ["Điện hạ"]
+
+
 
 
 def test_iter_in_background_keeps_order_forwards_errors_and_stops_on_break() -> None:

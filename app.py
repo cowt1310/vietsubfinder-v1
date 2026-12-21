@@ -106,7 +106,7 @@ def main() -> int:
         default="vi",
         choices=["vi", "multi", "latin", "korean", "images_only"],
     )
-    parser.add_argument("--fps", type=float, default=8.0, help="Tốc độ lấy mẫu khung hình (mặc định 8 FPS)")
+    parser.add_argument("--fps", type=float, default=15.0, help="Tốc độ lấy mẫu khung hình (mặc định 15 FPS, giống giao diện)")
     parser.add_argument("--kmeans", action="store_true", help="Bật lọc nền K-Means trước khi OCR")
     parser.add_argument("--cpu", action="store_true", help="Ép chạy bằng CPU thay vì GPU DirectML")
     parser.add_argument("--top", type=float, default=0.72, help="Tỷ lệ cạnh trên vùng ROI (0.0 - 1.0)")

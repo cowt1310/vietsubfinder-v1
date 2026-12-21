@@ -120,6 +120,31 @@ def _ocr_quality_score(text: str, conf: float, language: str) -> float:
     return conf
 
 
+def _is_degraded_read(text: str, conf: float, language: str) -> bool:
+    return conf < 0.80 or len(text.strip()) <= 2 or (language == "vi" and vietnamese_cleanliness_score(text) < 0.65)
+
+
+def _ocr_frame(
+    engine: SubtitleOCREngine, config: ScanConfig, primary_img: np.ndarray, raw_img: np.ndarray | None
+) -> tuple[str, float]:
+    """OCR one frame, with the complementary Raw <-> K-Means fallback on failed or degraded reads."""
+    text, conf = engine.recognize_crop(primary_img, min_confidence=config.min_ocr_confidence)
+    if raw_img is None:
+        return text, conf
+    degraded = bool(text) and _is_degraded_read(text, conf, config.language)
+    alt_img = None
+    if config.use_kmeans_filter:
+        if (not text) or degraded:
+            alt_img = raw_img
+    elif degraded or ((not text) and _has_outlined_subtitle_signature(raw_img)):
+        alt_img = apply_kmeans_text_filter(raw_img, config.kmeans_clusters)
+    if alt_img is not None:
+        alt_text, alt_conf = engine.recognize_crop(alt_img, min_confidence=config.min_ocr_confidence)
+        if _ocr_quality_score(alt_text, alt_conf, config.language) > _ocr_quality_score(text, conf, config.language):
+            return alt_text, alt_conf
+    return text, conf
+
+
 def _has_outlined_subtitle_signature(bgr_crop: np.ndarray) -> bool:
     """
     Scale- and height-invariant check (~0.1ms): bright white or saturated colored glyph core
@@ -241,49 +266,30 @@ def run_extraction_pipeline(
         if should_cancel and should_cancel():
             break
 
+        raw_color = seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
         if config.language == "images_only":
             img_counter += 1
             text = f"[Sub_{img_counter:04d}]"
             conf = 1.0
         else:
-            text, conf = engine.recognize_crop(
-                seg.frame_crop_bgr,
-                min_confidence=config.min_ocr_confidence,
-            )
+            text, conf = _ocr_frame(engine, config, seg.frame_crop_bgr, raw_color)
 
-            # Complementary Raw <-> K-Means fallback on failed or degraded reads so neither
-            # K-Means over-stripping nor cluttered raw backgrounds can corrupt/drop a subtitle.
-            raw_color_src = seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
-            if raw_color_src is not None:
-                alt_img = None
-                degraded = (
-                    bool(text)
-                    and (
-                        conf < 0.80
-                        or len(text.strip()) <= 2
-                        or (config.language == "vi" and vietnamese_cleanliness_score(text) < 0.65)
-                    )
+            # One frame of a cue can read as garbage while its neighbours read cleanly:
+            # retry other frames of the same cue until a clean read appears.
+            for alt_raw in seg.alt_raw_crops:
+                if text and not _is_degraded_read(text, conf, config.language):
+                    break
+                alt_primary = (
+                    apply_kmeans_text_filter(alt_raw, config.kmeans_clusters) if config.use_kmeans_filter else alt_raw
                 )
-                if config.use_kmeans_filter:
-                    if (not text) or degraded:
-                        alt_img = raw_color_src
-                elif degraded or ((not text) and _has_outlined_subtitle_signature(raw_color_src)):
-                    alt_img = apply_kmeans_text_filter(raw_color_src, config.kmeans_clusters)
-
-                if alt_img is not None:
-                    alt_text, alt_conf = engine.recognize_crop(
-                        alt_img,
-                        min_confidence=config.min_ocr_confidence,
-                    )
-                    if _ocr_quality_score(alt_text, alt_conf, config.language) > _ocr_quality_score(
-                        text, conf, config.language
-                    ):
-                        text, conf = alt_text, alt_conf
+                alt_text, alt_conf = _ocr_frame(engine, config, alt_primary, alt_raw)
+                if _ocr_quality_score(alt_text, alt_conf, config.language) > _ocr_quality_score(
+                    text, conf, config.language
+                ):
+                    text, conf, raw_color = alt_text, alt_conf, alt_raw
 
             if not text:
                 continue
-
-        raw_color = seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
         crop_jpeg = encode_crop_jpeg(raw_color)
 
         # Live streaming deduplication with previous entry

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 import time
@@ -445,6 +445,7 @@ class _PendingSegment:
     anchor_gray: np.ndarray
     raw_crop_bgr: np.ndarray
     rep_crop_bgr: np.ndarray
+    alt_raw_crops: list[np.ndarray] = field(default_factory=list)
 
 
 _ANCHOR_K3 = np.ones((3, 3), np.uint8)
@@ -896,9 +897,11 @@ def iter_subtitle_segments(
         )
 
         # Reject ultra-short glitches after tightening while preserving real short cues
+        # A collapse usually means the anchor mask caught busy background, not that the cue is fake:
+        # keep the coarse bounds so short real cues ('Rõ') still reach OCR (recall first).
         min_refined_ms = min(config.min_duration_ms, 120)
         if anchor is not None and (ref_end - ref_start) < min_refined_ms:
-            return None
+            ref_start, ref_end = pending.coarse_start_ms, pending.coarse_end_ms
 
         # Suppress pure redundant duplicate splits whose refined bounds are completely
         # contained inside the previous emission with bidirectional anchor agreement.
@@ -931,6 +934,7 @@ def iter_subtitle_segments(
             end_ms=ref_end,
             frame_crop_bgr=pending.rep_crop_bgr,
             raw_crop_bgr=pending.raw_crop_bgr,
+            alt_raw_crops=pending.alt_raw_crops,
         )
 
     def enqueue_segment(final_end_ms: int) -> None:
@@ -945,6 +949,9 @@ def iter_subtitle_segments(
                     strong_indices = list(range(len(active_frames)))
                 best_idx = strong_indices[len(strong_indices) // 2]
                 raw_frame, anc_gray, _, anc_ms = active_frames[best_idx]
+                n_strong = len(strong_indices)
+                alt_idx = {strong_indices[n_strong // 4], strong_indices[(3 * n_strong) // 4]} - {best_idx}
+                alt_raw = [active_frames[i][0] for i in sorted(alt_idx)]
                 rep_frame = (
                     apply_kmeans_text_filter(raw_frame, config.kmeans_clusters)
                     if config.use_kmeans_filter
@@ -958,6 +965,7 @@ def iter_subtitle_segments(
                         anchor_gray=anc_gray,
                         raw_crop_bgr=raw_frame,
                         rep_crop_bgr=rep_frame,
+                        alt_raw_crops=alt_raw,
                     )
                 )
         active_start_ms = None

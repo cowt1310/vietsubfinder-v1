@@ -80,6 +80,8 @@ class CandidateSegment:
     end_ms: int
     frame_crop_bgr: np.ndarray
     raw_crop_bgr: np.ndarray | None = None
+    # Other raw frames of the same cue, OCR'd only when the main frame reads empty or garbled
+    alt_raw_crops: list[np.ndarray] = field(default_factory=list)
 
 
 @dataclass(slots=True)
