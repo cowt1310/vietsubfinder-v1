@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from difflib import SequenceMatcher
+import os
 from pathlib import Path
 import queue
 import re
@@ -13,9 +17,10 @@ import numpy as np
 
 from vsf_core.cleaner import strip_vietnamese_accents, vietnamese_cleanliness_score
 from vsf_core.detector import apply_kmeans_text_filter, iter_subtitle_segments
-from vsf_core.models import ScanConfig, SubtitleEntry, ms_to_srt_timestamp
+from vsf_core.models import CandidateSegment, ScanConfig, SubtitleEntry, ms_to_srt_timestamp
 from vsf_core.ocr_engine import SubtitleOCREngine
 from vsf_core.original_detector import iter_original_segments
+from vsf_core.static_overlay import static_overlay_image
 from vsf_core.vision_cleaner import encode_crop_jpeg
 
 
@@ -216,6 +221,38 @@ def _iter_in_background(source: Iterator, stop: threading.Event, maxsize: int = 
         worker.join(timeout=5.0)
 
 
+def _read_in_parallel(
+    engine: SubtitleOCREngine, segments: Iterator[CandidateSegment], video_path: str | Path, config: ScanConfig
+) -> Iterator[tuple[CandidateSegment, tuple[str, float]]]:
+    """
+    Read cues on several threads, each with single-threaded recognizers; the order stays the same.
+    The permanent watermark is looked up first, while the detector already searches the first cues.
+    """
+    workers = max(1, min(8, (os.cpu_count() or 2) - 1))
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vsf-read")
+    waiting: deque[tuple[CandidateSegment, Future[tuple[str, float]]]] = deque()
+
+    def oldest() -> tuple[CandidateSegment, tuple[str, float]]:
+        seg, job = waiting.popleft()
+        return seg, job.result()
+
+    overlay = pool.submit(static_overlay_image, video_path, config)
+    learned = False
+    try:
+        for seg in segments:
+            if not learned:
+                engine.learn_overlays(overlay.result())
+                learned = True
+            job = pool.submit(engine.recognize_cue, seg.raw_crop_bgr, seg.darkest_crop_bgr, config.min_ocr_confidence)
+            waiting.append((seg, job))
+            while waiting and (waiting[0][1].done() or len(waiting) > 2 * workers):
+                yield oldest()
+        while waiting:
+            yield oldest()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
 def run_extraction_pipeline(
     video_path: str | Path,
     config: ScanConfig,
@@ -261,13 +298,21 @@ def run_extraction_pipeline(
     def detector_should_cancel() -> bool:
         return stop_detector.is_set() or bool(should_cancel and should_cancel())
 
+    read_stable_cues = config.language == "vi" and config.detector == "original"
+    scan_config = config
+    if read_stable_cues and save_dir is None:
+        scan_config = replace(config, use_kmeans_filter=False)  # the filtered image would only be saved, never read
     segments = detectors[config.detector](
         video_path=video_path,
-        config=config,
+        config=scan_config,
         progress_cb=handle_detector_progress,
         should_cancel=detector_should_cancel,
     )
-    for seg in _iter_in_background(segments, stop_detector):
+    segments = _iter_in_background(segments, stop_detector)
+    reads: Iterator[tuple[CandidateSegment, tuple[str, float] | None]] = ((seg, None) for seg in segments)
+    if read_stable_cues:
+        reads = _read_in_parallel(engine, segments, video_path, config)
+    for seg, cue_read in reads:
         if should_cancel and should_cancel():
             break
 
@@ -276,8 +321,8 @@ def run_extraction_pipeline(
             img_counter += 1
             text = f"[Sub_{img_counter:04d}]"
             conf = 1.0
-        elif config.language == "vi" and seg.darkest_crop_bgr is not None:
-            text, conf = engine.recognize_cue(raw_color, seg.darkest_crop_bgr, config.min_ocr_confidence)
+        elif cue_read is not None:
+            text, conf = cue_read
             if not text:
                 continue
         else:

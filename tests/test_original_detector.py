@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
+import time
 
 import cv2
 import numpy as np
@@ -30,7 +32,7 @@ def _draw_line(frame: np.ndarray, text: str, baseline: int, center_x: int = W //
     cv2.putText(frame, text, org, font, scale, (255, 255, 255), 2, cv2.LINE_AA)
 
 
-def _make_video(path: Path, n_frames: int, cues, background: str = "flat") -> Path:
+def _make_video(path: Path, n_frames: int, cues, background: str = "flat", spacing: int = 34) -> Path:
     """cues: list of (first_frame, last_frame_exclusive, [lines], center_x)."""
     rng = np.random.default_rng(7)
     if background == "moving":
@@ -47,7 +49,7 @@ def _make_video(path: Path, n_frames: int, cues, background: str = "flat") -> Pa
         for first, last, lines, *cx in cues:
             if first <= i < last:
                 for k, text in enumerate(reversed(lines)):
-                    _draw_line(frame, text, 335 - k * 34, *(cx or [W // 2]))
+                    _draw_line(frame, text, 335 - k * spacing, *(cx or [W // 2]))
         writer.write(frame)
     writer.release()
     return path
@@ -131,6 +133,19 @@ def test_long_cue_is_not_split(tmp_path):
     _assert_bounds(segs[0], 15, 170)
 
 
+def test_frames_inside_a_long_cue_are_mostly_not_analysed(tmp_path, monkeypatch):
+    analysed = []
+    real = original_detector._analyse_frame
+    monkeypatch.setattr(
+        original_detector, "_analyse_frame", lambda pos, *rest: analysed.append(pos) or real(pos, *rest)
+    )
+    video = _make_video(tmp_path / "a.avi", 260, [(20, 240, ["VERY LONG SENTENCE"])])
+    segs = _scan(video)
+    assert len(segs) == 1
+    _assert_bounds(segs[0], 20, 240)
+    assert len(analysed) < 130
+
+
 def test_back_to_back_cues_are_separated(tmp_path):
     cues = [(20, 50, ["Where are you going"]), (50, 80, ["Back to the village"]), (80, 110, ["Wait for me please"])]
     segs = _scan(_make_video(tmp_path / "a.avi", 130, cues))
@@ -143,6 +158,35 @@ def test_two_line_cue_is_one_segment(tmp_path):
     segs = _scan(_make_video(tmp_path / "a.avi", 80, [(20, 55, ["First line of text", "and the second line"])]))
     assert len(segs) == 1
     _assert_bounds(segs[0], 20, 55)
+
+
+LONG_LINE = "MAY LO LINH DAN VO DANG MOI LUYEN"
+
+
+def test_line_added_above_a_line_that_stays_starts_a_new_segment(tmp_path):
+    cues = [(20, 60, [LONG_LINE]), (40, 60, ["- NHANH", ""], W // 2)]
+    video = _make_video(tmp_path / "a.avi", 90, cues, spacing=26)
+    segs = _scan(video)
+    assert len(segs) == 2
+    _assert_bounds(segs[0], 20, 40)
+    _assert_bounds(segs[1], 40, 60)
+
+
+def test_cue_whose_second_line_appears_a_moment_later_keeps_its_start(tmp_path):
+    cues = [(20, 40, [LONG_LINE]), (25, 40, ["- NHANH", ""], W // 2)]
+    video = _make_video(tmp_path / "a.avi", 70, cues, spacing=26)
+    segs = _scan(video)
+    assert len(segs) == 1
+    _assert_bounds(segs[0], 20, 40)
+
+
+def test_line_that_leaves_before_the_other_line_ends_the_segment(tmp_path):
+    cues = [(20, 60, [LONG_LINE]), (20, 40, ["- NHANH", ""], W // 2)]
+    video = _make_video(tmp_path / "a.avi", 90, cues, spacing=26)
+    segs = _scan(video)
+    assert len(segs) == 2
+    _assert_bounds(segs[0], 20, 40)
+    _assert_bounds(segs[1], 40, 60)
 
 
 def test_moving_background_without_text_gives_nothing(tmp_path):
@@ -326,14 +370,24 @@ def test_pipeline_reads_vietnamese_cues_from_the_darkest_image(monkeypatch):
     from vsf_core.models import CandidateSegment
 
     raw, darkest = np.full((20, 60, 3), 9, np.uint8), np.zeros((20, 60, 3), np.uint8)
-    cues = [CandidateSegment(0, 900, raw, raw, [], darkest), CandidateSegment(2000, 2900, raw, raw, [], darkest)]
+    cues = [CandidateSegment(i * 1000, i * 1000 + 900, raw + i, raw + i, [], darkest + i) for i in range(40)]
     monkeypatch.setattr(pipeline, "iter_original_segments", lambda **_: iter(cues))
-    texts = iter([("Đi thôi", 0.99), ("", 0.0)])
+
+    monkeypatch.setattr(pipeline, "static_overlay_image", lambda *_: None)
+
+    def text_of(number: int) -> str:
+        return hashlib.md5(bytes([number])).hexdigest()  # no two alike, or the pipeline would join them
 
     class Engine:
+        def learn_overlays(self, image):
+            assert image is None
+
         def recognize_cue(self, got_raw, got_darkest, min_confidence):
-            assert got_raw is raw and got_darkest is darkest
-            return next(texts)
+            number = int(got_darkest[0, 0, 0])
+            assert got_raw[0, 0, 0] == number + 9
+            time.sleep(0.02 if number % 3 == 0 else 0.0)  # threads finish out of order
+            return ("", 0.0) if number == 5 else (text_of(number), 0.99)
 
     entries = pipeline.run_extraction_pipeline("x.mp4", ScanConfig(detector="original"), ocr_engine=Engine())
-    assert [(e.start_ms, e.end_ms, e.text) for e in entries] == [(0, 900, "Đi thôi")]
+    expected = [(n * 1000, n * 1000 + 900, text_of(n)) for n in range(40) if n != 5]
+    assert [(e.start_ms, e.end_ms, e.text) for e in entries] == expected

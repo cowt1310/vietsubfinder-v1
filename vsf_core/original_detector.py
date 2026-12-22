@@ -100,6 +100,14 @@ class _Stored:
         elif level >= 0.85 * self.level:
             cv2.min(self.darkest, bgr, self.darkest)
 
+    def darken_between(self, crops: list[np.ndarray], luma_before: np.ndarray, luma_after: np.ndarray) -> None:
+        """Add frames that were not analysed, when the text is fully visible right before and after them."""
+        if self.darkest is not None and all(
+            cv2.mean(luma, self.text)[0] >= 0.85 * self.level for luma in (luma_before, luma_after)
+        ):
+            for bgr in crops:
+                cv2.min(self.darkest, bgr, self.darkest)
+
 
 # --------------------------------------------------------------------------- per-frame mask
 
@@ -124,12 +132,13 @@ def _clear_border(im: np.ndarray, size: int) -> None:
     im[:, -size:] = 0
 
 
-def _channel_edges(yuv: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per channel: (strongest of 4 directions, diagonal, vertical-gradient) edge strengths."""
+def _channel_edges(plane: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Of one colour plane: (strongest of 4 directions, diagonal, vertical-gradient) edge strengths."""
+    zero = np.zeros(plane.shape, np.int16)
 
     def strength(kernel: np.ndarray) -> np.ndarray:
         # filter2D correlates, so the kernels read like the pixel neighbourhood
-        return np.abs(cv2.filter2D(yuv, cv2.CV_16S, kernel))
+        return cv2.absdiff(cv2.filter2D(plane, cv2.CV_16S, kernel), zero)
 
     vert, diag = strength(_EDGE_V), strength(_EDGE_D1)
     strongest = cv2.max(cv2.max(vert, strength(_EDGE_H)), cv2.max(diag, strength(_EDGE_D2)))
@@ -140,7 +149,8 @@ def _apply_valley_threshold(im: np.ndarray) -> None:
     """Per 32-row block: zero everything below the histogram valley between its two main peaks."""
     for top in range(0, im.shape[0], _BLOCK_ROWS):
         block = im[top : top + _BLOCK_ROWS]
-        hist = np.bincount(block.ravel())
+        size = int(cv2.minMaxLoc(block)[1]) + 1
+        hist = cv2.calcHist([block], [0], None, [size], [0, size]).ravel()
         hist[0] = 0
         used = np.flatnonzero(hist)
         if used.size == 0:
@@ -155,11 +165,11 @@ def _apply_valley_threshold(im: np.ndarray) -> None:
             lowest = int(np.argmin(between))
             if between[lowest] < hist[thr]:
                 thr = left + 1 + lowest
-        block[block < thr] = 0
+        cv2.threshold(block, thr - 1, 0, cv2.THRESH_TOZERO, dst=block)
 
 
 def _moderate_threshold(im: np.ndarray, ratio: float) -> np.ndarray:
-    peak = int(im.max())
+    peak = int(cv2.minMaxLoc(im)[1])
     if peak == 0:
         return np.zeros(im.shape, np.uint8)
     return cv2.inRange(im, int(peak * ratio), 65535)
@@ -167,22 +177,23 @@ def _moderate_threshold(im: np.ndarray, ratio: float) -> np.ndarray:
 
 def _stroke_mask(total: np.ndarray, ratio: float) -> np.ndarray:
     _apply_valley_threshold(total)
-    # float32 holds these sums (< 2**24) exactly
-    smooth = (cv2.filter2D(total.astype(np.float32), cv2.CV_32F, _SMOOTH).astype(np.int32) // 220).astype(np.uint16)
+    # float32 holds these sums (< 2**24) exactly, and quotients below 2**16 cannot round up to the next integer
+    smooth = (cv2.filter2D(total.astype(np.float32), cv2.CV_32F, _SMOOTH) / 220).astype(np.uint16)
     _clear_border(smooth, 2)
-    around = (cv2.filter2D(smooth.astype(np.float32), cv2.CV_32F, _SURROUND).astype(np.int32) // 100).astype(np.uint16)
-    around[smooth == 0] = 0
-    mixed = (smooth & around) + ((smooth ^ around) >> 1)  # average that cannot overflow uint16
+    around = (cv2.filter2D(smooth.astype(np.float32), cv2.CV_32F, _SURROUND) / 100).astype(np.uint16)
+    around = cv2.bitwise_and(around, around, mask=cv2.inRange(smooth, 1, 65535))
+    mixed = cv2.bitwise_and(smooth, around) + (cv2.bitwise_xor(smooth, around) >> 1)  # average without overflow
     _clear_border(mixed, 2)
     return _moderate_threshold(mixed, ratio)
 
 
-def _colour_sums(yuv_edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _colour_sums(planes: tuple[np.ndarray, np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     """Plain Y+U+V and colour-weighted Y+5(U+V) edge sums, without the 1 px border."""
-    y, u, v = cv2.split(yuv_edges.view(np.uint16))
+    y, u, v = (plane.view(np.uint16) for plane in planes)
     chroma = cv2.add(u, v)
-    plain, coloured = cv2.add(y, chroma), cv2.scaleAdd(chroma.astype(np.float32), 5.0, y.astype(np.float32))
-    coloured = coloured.astype(np.uint16)
+    plain = cv2.add(y, chroma)
+    # An edge is at most 16 * 255 strong, so Y + 5(U + V) stays below 65536
+    coloured = cv2.add(cv2.add(plain, cv2.add(chroma, chroma)), cv2.add(chroma, chroma))
     _clear_border(plain, 1)
     _clear_border(coloured, 1)
     return plain, coloured
@@ -190,21 +201,21 @@ def _colour_sums(yuv_edges: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def _frame_masks(bgr: np.ndarray, rules: OriginalRules) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return (stroke mask, edge mask, Y channel) of one ROI crop."""
-    yuv = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV)
-    strongest, diag, vert = _channel_edges(yuv)
+    planes = cv2.split(cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV))
+    strongest, diag, vert = zip(*map(_channel_edges, planes))
     thr = rules.moderate_threshold
 
-    if int(strongest[1:-1, 1:-1].max()) < MIN_EDGE_PEAK:
-        empty = np.zeros(yuv.shape[:2], np.uint8)
-        return empty, empty, cv2.extractChannel(yuv, 0)
+    if max(int(s[1:-1, 1:-1].max()) for s in strongest) < MIN_EDGE_PEAK:
+        empty = np.zeros(bgr.shape[:2], np.uint8)
+        return empty, empty, planes[0]
     plain, coloured = _colour_sums(strongest)
     strokes = cv2.bitwise_or(_stroke_mask(plain, thr), _stroke_mask(coloured, thr))
 
-    edges = np.zeros(yuv.shape[:2], np.uint8)
+    edges = np.zeros(bgr.shape[:2], np.uint8)
     for parts in (diag, vert):
         for total in _colour_sums(parts):
             edges |= _moderate_threshold(total, thr)
-    return strokes, edges, cv2.extractChannel(yuv, 0)
+    return strokes, edges, planes[0]
 
 
 # --------------------------------------------------------------------------- row rules
@@ -386,14 +397,16 @@ def _filter_strokes(
     """Turn a raw stroke mask into the text mask of the frame (FilterTransformedImage)."""
     h, w = strokes.shape
     nothing = np.zeros((h, w), np.uint8), False
-    near_edges = cv2.dilate(edges, None, iterations=int(rules.min_sub_height * rules.frame_h) // 2 or 1)
+    grow = 2 * (int(rules.min_sub_height * rules.frame_h) // 2 or 1) + 1
+    near_edges = cv2.dilate(edges, np.ones((grow, grow), np.uint8))
     original = cv2.bitwise_and(strokes, near_edges)
     rows_ok, found = second_filtration(original, edges, 0, last_row, rules)
     if not found:
         return nothing
 
     reach = int(rules.min_symbol_height * rules.frame_h) + 1
-    restored = np.where(_rows_near(rows_ok, reach)[:, None], original, 0).astype(np.uint8)
+    restored = original.copy()
+    restored[~_rows_near(rows_ok, reach)] = 0
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(restored, connectivity=8)
     touches = np.zeros(n_labels, bool)
     touches[labels[rows_ok > 0]] = True
@@ -409,8 +422,8 @@ def _filter_strokes(
         return nothing
     figures = (touches.astype(np.uint8) * 255)[labels]
     symbols = (symbol.astype(np.uint8) * 255)[labels]
-    text = np.where(_rows_near(symbols, reach)[:, None], figures, 0).astype(np.uint8)
-    return _extend_from_original(text, original), True
+    figures[~_rows_near(symbols, reach)] = 0
+    return _extend_from_original(figures, original), True
 
 
 def _drop_small_symbols(im: np.ndarray, rules: OriginalRules) -> tuple[np.ndarray, bool]:
@@ -540,6 +553,63 @@ def _compare_direct(
     return _lines_agree(im2, im1, lines, rules.luminance_line_error)
 
 
+def _brightness(luma: np.ndarray, letters: np.ndarray) -> float:
+    """Level (0..255) that the brightest tenth of these pixels reaches: the fill of light letters."""
+    return float(np.percentile(luma[letters > 0], 90)) - 255.0
+
+
+def _new_text_area(
+    text: np.ndarray,
+    luma: np.ndarray,
+    edges: np.ndarray,
+    other_text: np.ndarray,
+    other_edges: np.ndarray,
+    min_brightness: float,
+    rules: OriginalRules,
+) -> np.ndarray | None:
+    """Where `text` holds letters whose edges the other moment does not show, or None."""
+    only = cv2.bitwise_and(text, cv2.bitwise_not(cv2.dilate(other_text, np.ones((5, 5), np.uint8))))
+    smallest = round(0.0003 * rules.frame_w * rules.frame_h)  # a single letter is larger, most remains of a scene are not
+    if cv2.countNonZero(only) < smallest:
+        return None
+    height = max(3, round(rules.min_symbol_height * rules.frame_h))
+    joined = cv2.morphologyEx(only, cv2.MORPH_CLOSE, np.ones((3, height), np.uint8))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(joined, connectivity=8)
+    area = np.zeros_like(text)
+    for k in range(1, count):
+        x, y, w, h = stats[k, :4]
+        if h < height or w < height:
+            continue
+        box = np.s_[y : y + h, x : x + w]
+        letters = cv2.bitwise_and(only[box], np.where(labels[box] == k, 255, 0).astype(np.uint8))
+        if cv2.countNonZero(letters) < smallest:
+            continue
+        points = cv2.countNonZero(cv2.bitwise_and(edges[box], letters))
+        if points < rules.min_points_number:
+            continue
+        shared = cv2.countNonZero(cv2.bitwise_and(cv2.bitwise_and(edges[box], other_edges[box]), letters))
+        if shared < 0.5 * points and _brightness(luma[box], letters) >= min_brightness:
+            area[box] |= letters
+    return area if area.any() else None
+
+
+def _line_change(cur: _Stored, text: np.ndarray, luma: np.ndarray, edges: np.ndarray, rules: OriginalRules):
+    """
+    (new letters, letters that left) while the rest of the subtitle stays, or None.
+
+    The comparison of whole rows accepts a difference of 30 %, so a short line that joins or leaves
+    a long one right next to it goes unnoticed there and would never be read.
+    """
+    before, now = _keep_where(cur.text, cur.luma), _keep_where(text, luma)
+    if not before.any():
+        return None
+    # Remains of the scene next to the subtitle are seldom as bright as its letters
+    min_brightness = 0.8 * _brightness(cur.luma, before)
+    added = _new_text_area(now, luma, edges, before, cur.edges, min_brightness, rules)
+    removed = _new_text_area(before, cur.luma, cur.edges, now, edges, min_brightness, rules)
+    return None if added is None and removed is None else (added, removed)
+
+
 def _refilter(text: np.ndarray, edges: np.ndarray, lines: list[tuple[int, int]], rules: OriginalRules) -> np.ndarray:
     """Re-apply the text rules inside known lines until stable, then drop lines that are not text."""
     while True:
@@ -662,6 +732,9 @@ class _FrameWindow:
     def pos(self, idx: int) -> int:
         return self._raw[idx][0]
 
+    def crop(self, idx: int) -> np.ndarray:
+        return self._raw[idx][1]
+
     def end_pos(self) -> int:
         """Moment the last frame stops being shown."""
         return self._raw[self.last][0] + self._frame_ms
@@ -681,6 +754,24 @@ class _FrameWindow:
             text = cv2.bitwise_and(text, f.text)
             luma = _stable_luma(luma, f.luma, self._rules)
         return analyse_image(text, luma, self._rules), text, luma
+
+    def next_possible_start(self, idx: int) -> int:
+        """
+        First frame from idx on where a subtitle may begin.
+
+        Going backwards through the frames that must all show it: where the common text is lost,
+        no subtitle can begin at or before that frame.
+        """
+        text = luma = None
+        for i in range(idx + self._rules.sub_frame_length - 1, idx - 1, -1):
+            f = self.get(i)
+            if f.found and text is not None:
+                text, luma = cv2.bitwise_and(text, f.text), _stable_luma(luma, f.luma, self._rules)
+            elif f.found:
+                text, luma = f.text, f.luma
+            if not f.found or not analyse_image(text, luma, self._rules):
+                return i + 1
+        return idx
 
     def forget_before(self, idx: int) -> None:
         if self.last is not None:
@@ -717,17 +808,14 @@ def _find_text_start(
                 text = cv2.bitwise_and(a.text, b.text)
                 luma = _stable_luma(a.luma, b.luma, rules)
                 ok = analyse_image(text, luma, rules)
-                if ok:
-                    middle = range(fn + first + 1, fn + second)
-                    for i in middle:
-                        window.request(i)
-                    frames = [window.get(i) for i in middle]
-                    ok = all(f.found for f in frames)
-                    if ok:
-                        for f in frames:
-                            text = cv2.bitwise_and(text, f.text)
-                            luma = _stable_luma(luma, f.luma, rules)
-                        ok = analyse_image(text, luma, rules)
+                for i in (first + (second - first) // 2, *range(first + 1, second)):  # the middle one rules out most
+                    if not ok:
+                        break
+                    f = window.get(fn + i)
+                    if f.found:
+                        text = cv2.bitwise_and(text, f.text)
+                        luma = _stable_luma(luma, f.luma, rules)
+                    ok = f.found and analyse_image(text, luma, rules)
                 if ok:
                     return fn
                 fn += half
@@ -755,6 +843,16 @@ def _change_offset(
     return length - 1
 
 
+def _line_change_offset(window: _FrameWindow, fn: int, cur: _Stored, removed: np.ndarray, rules: OriginalRules) -> int:
+    """How many frames after fn still show the letters that leave."""
+    letters = cv2.bitwise_and(cur.edges, removed)
+    points = cv2.countNonZero(letters)
+    for offset in range(rules.sub_frame_length - 1):
+        if cv2.countNonZero(cv2.bitwise_and(letters, window.get(fn + offset).edges)) < 0.5 * points:
+            return offset
+    return rules.sub_frame_length - 1
+
+
 def _vanish_offset(
     window: _FrameWindow, fn: int, cur: _Stored, prev_edges: np.ndarray, rules: OriginalRules
 ) -> int:
@@ -773,7 +871,37 @@ def _vanish_offset(
 
 
 def _same_stored(a: _Stored, b: _Stored, rules: OriginalRules) -> bool:
-    return _same_subtitle(a.text, a.luma, a.edges, a.edges, b.text, b.luma, b.edges, rules)
+    return (
+        _same_subtitle(a.text, a.luma, a.edges, a.edges, b.text, b.luma, b.edges, rules)
+        and _line_change(a, b.text, b.luma, b.edges, rules) is None
+    )
+
+
+def _skip_unchanged(window: _FrameWindow, fn: int, cur: _Stored, prev_edges: np.ndarray, rules: OriginalRules) -> int:
+    """
+    Next frame that needs a look while `cur` plainly stays on screen; fn when it needs the detailed one.
+
+    A subtitle lasts sub_frame_length frames or more, so looking at every half of that length can
+    not miss one. Whenever anything differs, the frames in between are analysed one by one.
+    """
+    step = rules.sub_frame_length // 2
+    if not window.has(fn + step):
+        return fn
+    window.request(fn)
+    window.request(fn + step)
+    a, b = window.get(fn), window.get(fn + step)
+    if not (a.found and b.found):
+        return fn
+    text, luma = cv2.bitwise_and(a.text, b.text), _stable_luma(a.luma, b.luma, rules)
+    if (
+        not analyse_image(text, luma, rules)
+        or not _same_subtitle(cur.text, cur.luma, cur.edges, prev_edges, text, luma, b.edges, rules)
+        or _line_change(cur, text, luma, b.edges, rules) is not None
+    ):
+        return fn
+    cur.luma = _stable_luma(cur.luma, luma, rules)
+    cur.darken_between([window.crop(i) for i in range(fn, fn + step)], a.luma, b.luma)
+    return fn + step
 
 
 def _same_by_edges(cur: _Stored, prev: _Stored, rules: OriginalRules) -> bool:
@@ -849,15 +977,33 @@ def _scan_range(
             prev: _Stored | None = None  # finished subtitle, held back in case the next one continues it
             prev_begin = prev_begin_ms = prev_end_ms = 0
             prev_edges = window.get(fn).edges
+            look_closely_until = 0
 
             while True:
                 if not tick(fn):
                     break
                 at_end = not window.has(fn)
+                if cur is None and fn > end and not at_end:
+                    start = window.next_possible_start(fn)
+                    if start > fn:
+                        fn = start
+                        if fn - search_start >= length:
+                            break
+                        continue
+                settled = cur is not None and fn > end and fn - begin > length and not at_end
+                if settled and fn >= look_closely_until and window.pos(fn) - begin_ms > FADE_MS:
+                    ahead = _skip_unchanged(window, fn, cur, prev_edges, rules)
+                    if ahead > fn:
+                        prev_edges = window.get(fn).edges
+                        fn = ahead
+                        window.forget_before(fn)
+                        continue
+                    look_closely_until = fn + length // 2
                 for i in range(length + window.workers):
                     window.request(fn + i)
                 is_text, text, luma = window.stable(fn)
                 frame = window.get(fn)
+                line_change = None
                 if fn == begin:
                     cur = _Stored(text, frame.edges, luma, frame.bgr)
                 if cur is not None and fn - begin + 1 == length:
@@ -868,11 +1014,18 @@ def _scan_range(
                         begin = end = fn
                         begin_ms = frame.pos_ms
                         cur = _Stored(text, frame.edges, luma, frame.bgr)
-                    elif _same_subtitle(cur.text, cur.luma, cur.edges, prev_edges, text, luma, frame.edges, rules):
+                    elif _same_subtitle(
+                        cur.text, cur.luma, cur.edges, prev_edges, text, luma, frame.edges, rules
+                    ) and (
+                        fn - begin < 3 or (line_change := _line_change(cur, text, luma, frame.edges, rules)) is None
+                    ):
                         if fn - begin + 1 == 3:
                             cur = _Stored(text, frame.edges, luma, frame.bgr)  # past any fade-in
                         cur.luma = _stable_luma(cur.luma, frame.luma, rules)
                         cur.darken(frame.bgr, frame.luma, frame.pos_ms - begin_ms)
+                    elif line_change is not None and fn - begin < length:
+                        # Still appearing: too short to be a subtitle of its own, so the start stays
+                        cur = _Stored(text, frame.edges, luma, frame.bgr, alt_bgr=cur.alt_bgr)
                     else:
                         continues_prev = prev is not None and _same_stored(prev, cur, rules)
                         if not continues_prev:
@@ -881,7 +1034,14 @@ def _scan_range(
                                 if seg is not None:
                                     yield seg
                             prev_begin, prev_begin_ms = begin, begin_ms
-                        offset = _change_offset(window, fn, cur, prev_edges, rules) if fn > begin + 1 else 0
+                        same_rows = line_change is not None
+                        added, removed = line_change or _line_change(cur, text, luma, frame.edges, rules) or (None, None)
+                        if fn <= begin + 1 or added is not None:
+                            offset = 0  # the new letters are already there
+                        elif same_rows:
+                            offset = _line_change_offset(window, fn, cur, removed, rules)
+                        else:
+                            offset = _change_offset(window, fn, cur, prev_edges, rules)
                         change = window.get(fn + offset)
                         prev_end_ms = change.pos_ms
                         if fn + offset - prev_begin >= length:

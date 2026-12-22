@@ -94,7 +94,7 @@ def prepare_hardsub_line_rgb(bgr_line: np.ndarray) -> np.ndarray:
 class VietnameseLineRecognizer:
     """Fast CPU-optimized ONNX Runtime recognizer for full-diacritic Vietnamese subtitle lines."""
 
-    def __init__(self, cache_dir: Path | None = None) -> None:
+    def __init__(self, cache_dir: Path | None = None, threads: int = 0) -> None:
         onnx_path, vocab_path = ensure_vietnamese_model_files(cache_dir)
         self._chars: list[str] = json.loads(vocab_path.read_text(encoding="utf-8"))["chars"]
 
@@ -103,6 +103,7 @@ class VietnameseLineRecognizer:
         sess_opts = ort.SessionOptions()
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_opts.log_severity_level = 3
+        sess_opts.intra_op_num_threads = threads  # 0: all cores for one line; 1: callers run lines in parallel
         self._session = ort.InferenceSession(
             str(onnx_path),
             sess_options=sess_opts,
@@ -110,13 +111,23 @@ class VietnameseLineRecognizer:
         )
         self._input_name = self._session.get_inputs()[0].name
 
+    @property
+    def chars(self) -> list[str]:
+        """The alphabet; index 0 is the CTC blank."""
+        return self._chars
+
     def recognize_line(self, bgr_line: np.ndarray) -> tuple[str, float]:
         """Recognize a single horizontal Vietnamese text line crop and return (text, confidence)."""
+        return self.decode(self.log_probs(bgr_line))
+
+    def log_probs(self, bgr_line: np.ndarray) -> np.ndarray:
+        """Log probability of every letter (columns) at every step from left to right (rows)."""
+        nothing = np.zeros((0, len(self._chars)), np.float32)
         if bgr_line is None or bgr_line.size == 0:
-            return "", 0.0
+            return nothing
         h, w = bgr_line.shape[:2]
         if h < 6 or w < 6:
-            return "", 0.0
+            return nothing
 
         rgb = prepare_hardsub_line_rgb(bgr_line)
         rh, rw = rgb.shape[:2]
@@ -128,8 +139,12 @@ class VietnameseLineRecognizer:
         tensor = (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, :, :, :]
         log_probs = self._session.run(None, {self._input_name: tensor})[0]
         # Shape: [T, 1, C]
-        seq = log_probs[:, 0, :] if log_probs.ndim == 3 and log_probs.shape[1] == 1 else log_probs[0]
+        return log_probs[:, 0, :] if log_probs.ndim == 3 and log_probs.shape[1] == 1 else log_probs[0]
 
+    def decode(self, seq: np.ndarray) -> tuple[str, float]:
+        """Most likely letter of every step, repeated letters and blanks removed, and the mean probability."""
+        if len(seq) == 0:
+            return "", 0.0
         pred_ids = np.argmax(seq, axis=-1)
         chars_out: list[str] = []
         probs_out: list[float] = []

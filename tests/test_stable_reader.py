@@ -10,11 +10,13 @@ from vsf_core.stable_reader import (
     agreement,
     decide_line,
     is_foreign_line,
+    is_overlay,
     join_lines,
     keep_bright,
     merge_lines,
     reconcile,
     remove_border_background,
+    trim_sides,
 )
 
 
@@ -150,3 +152,47 @@ def test_marks_of_one_or_two_letters_that_are_no_syllable_are_dropped():
 def test_tiny_second_row_next_to_a_sure_line_is_dropped():
     lines = [LineRead("Vạn tiền bối!", 0.98, (0, 50, 200, 90)), LineRead("e", 0.99, (90, 100, 110, 130))]
     assert [line.text for line in merge_lines(lines)] == ["Vạn tiền bối!"]
+
+
+WATERMARK = [LineRead("Website duy nhat, nhanh nhat tai SITE.COM", 0.99, (400, 100, 1300, 160))]
+
+
+def test_pieces_of_the_permanent_watermark_are_recognised():
+    assert is_overlay(LineRead("te duy nhat, nhnh", 0.9), (420, 104, 700, 158), True, WATERMARK)
+    assert is_overlay(LineRead("Website duy nhat, nhanh nht tai SITE.COM", 1.0), (398, 98, 1305, 161), False, WATERMARK)
+
+
+def test_subtitle_with_words_of_the_watermark_is_not_taken_for_it():
+    assert not is_overlay(LineRead("Nhanh nhat", 0.99), (760, 98, 980, 161), False, WATERMARK)
+    assert not is_overlay(LineRead("Nhanh nhat", 0.99), (760, 10, 980, 70), True, WATERMARK)  # another row
+    assert not is_overlay(LineRead("Vậy sao?", 0.99), (760, 98, 980, 161), True, WATERMARK)  # dim, other words
+
+
+def test_doubtful_words_are_weighed_again_with_the_readings_of_the_same_line():
+    readings = [LineRead("Ghắc là có", 0.9), LineRead("Ghắc là có", 0.92), LineRead("xx", 0.2)]
+    asked = []
+
+    def respell(text, used):
+        asked.append((text, [r.text for r in used]))
+        return "Chắc là có"
+
+    line = decide_line(readings, LineRead("Chc là có", 0.95), 0.45, respell=respell)
+    assert line.text == "Chắc là có"
+    assert asked == [("Ghắc là có", ["Ghắc là có", "Ghắc là có"])]
+
+
+def test_empty_sides_next_to_the_text_are_cut_off():
+    line = np.zeros((60, 900, 3), np.uint8)
+    line[10:50, 400:500] = 240
+    line[20:30, 100:140] = 90  # dim remains of the scene
+    trimmed = trim_sides(line)
+    assert 100 < trimmed.shape[1] < 160
+    assert trimmed.shape[0] == 60
+    assert np.count_nonzero(trimmed.max(axis=2) == 240) == 40 * 100
+
+
+def test_line_without_empty_sides_or_without_any_text_is_not_cut():
+    full = np.zeros((60, 300, 3), np.uint8)
+    full[10:50, 5:295] = 240
+    assert trim_sides(full).shape == full.shape
+    assert trim_sides(np.zeros((60, 300, 3), np.uint8)).shape == (60, 300, 3)

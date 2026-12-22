@@ -101,9 +101,15 @@ d:\VideoSubFinder\
 - Chữ chỉ được nhận khi nét và độ sáng đứng yên 8 khung liên tiếp; không bao giờ cắt câu theo độ dài. Câu ngắn hơn 8 khung bị bỏ.
 - Đã đối chiếu với bản C++ biên dịch thật (22/12/2026): mặt nạ chữ từng khung và mốc giờ trùng khớp trên 46 clip tổng hợp 640x360.
 - Khác bản gốc có chủ ý: khung lớn hơn 1280x720 được phân tích ở cỡ đó (`MAX_WORK_WIDTH`, `MAX_WORK_HEIGHT`), bỏ khung không có nét rõ (`MIN_EDGE_PEAK`), giữ câu còn trên màn hình khi hết đoạn quét.
+- **Dòng thêm vào hoặc rời đi (`_line_change`):** luật gốc so nguyên hàng chữ và cho lệch 30%, nên một dòng ngắn ("- Nhanh") hiện thêm sát dòng dài đang đứng yên bị coi là cùng câu và mất hẳn. Bản này xét riêng cụm nét mới/mất; tách nhầm vô hại vì `merge_consecutive_subtitles` gộp lại câu trùng chữ.
+- **Nhảy bước (`_skip_unchanged`, `next_possible_start`):** khi câu đang đứng yên chỉ phân tích mỗi 4 khung (nửa độ dài câu ngắn nhất); hễ khác là phân tích lại từng khung, nên mốc giờ không đổi.
 - Đoạn quét dài hơn 2 phút được chia khúc 60 giây chạy trên nhiều tiến trình (`_scan_parallel`); kết quả giống hệt chạy một tiến trình (có test).
 - **Đọc chữ (`vsf_core/stable_reader.py`, chỉ tiếng Việt):** bộ dò đưa thêm `darkest_crop_bgr` (giá trị tối nhất của từng điểm ảnh khi câu còn hiện), nên cảnh chuyển động phía sau tối đi còn chữ sáng giữ nguyên. Vùng sáng chạm mép ảnh cũng bị tô đen.
 - Mỗi dòng được đọc bằng AsterNet và bộ đọc đa ngôn ngữ PP-OCRv6. Hai bên khớp thì chắc chắn; dòng Trung/Nhật/Hàn và watermark mờ (`FAINT`) bị bỏ; chỉ một bên đọc được thì giữ với độ tự tin 0.5 để soát tay.
+- Watermark đứng yên suốt phim: `static_overlay.py` cộng 60 thời điểm để đọc ra chữ của nó, `is_overlay` bỏ đúng dòng đó. `keep_bright` làm tối phần mờ hơn sub để watermark nằm cùng hàng không lẫn vào.
+- AsterNet đọc mỗi dòng 5 lần ở vị trí/độ rộng hơi khác (`_variations`) rồi bỏ phiếu. Đừng dừng sớm khi 2 lần đầu giống nhau: đã thử, mất khoảng 10 câu đúng dấu mỗi 300 câu.
+- `vi_spelling.py` cân lại chữ còn mơ hồ: xác suất CTC của cả từ cộng độ phổ biến của âm tiết (`vi_syllables.py`, lấy từ `wordfreq`, CC BY-SA 4.0). Chữ nhìn rõ không bao giờ bị đổi.
+- `pipeline._read_in_parallel` đọc nhiều câu cùng lúc (tối đa 8 luồng) trong khi bộ dò vẫn chạy; mỗi phiên ONNX dùng 1 nhân, DBNet trên GPU có khóa.
 - DBNet ở đây dùng ảnh cạnh dài tối đa 1280 (`DETECT_MAX_SIDE`), nhanh hơn mặc định của RapidOCR (phóng cạnh ngắn lên 736).
 - Giới hạn: sub lệch hẳn trái/phải bị luật căn giữa bỏ qua, dùng chế độ mặc định cho video đó.
 - Khi sửa `original_detector.py`, giữ nguyên thứ tự luật và hằng số; đừng "tối ưu" mà không đối chiếu lại.

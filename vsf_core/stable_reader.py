@@ -14,10 +14,12 @@ left out; a line only one of them can read keeps a low confidence so the user ca
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 import re
+import threading
 import unicodedata
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -25,6 +27,7 @@ from rapidocr import RapidOCR
 
 from vsf_core.cleaner import _VI_SYLLABLE_RE
 from vsf_core.vi_recognizer import VietnameseLineRecognizer
+from vsf_core.vi_spelling import Speller
 
 DETECT_MAX_SIDE = 1280
 AGREE = 0.6  # share of equal letters from which two readings are the same line
@@ -34,6 +37,7 @@ DOUBTFUL_CONFIDENCE = 0.5  # shown as "needs review" in the table
 _END_MARKS = re.compile(r"[\s.,:;!?…]*$")
 FAINT_CONFIDENCE = 0.46  # readable, but dim like a watermark
 Box = tuple[int, int, int, int]  # x1, y1, x2, y2
+_QUIET = {"Global.log_level": "error", "Global.use_cls": False}
 _STRAY_MARKS = "/\\|\"[]{}<>_*=~^`"
 
 
@@ -42,6 +46,7 @@ class LineRead:
     text: str
     confidence: float
     box: Box = (0, 0, 0, 0)
+    log_probs: np.ndarray | None = field(default=None, repr=False, compare=False)  # of the recognizer
 
 
 def remove_border_background(bgr: np.ndarray) -> np.ndarray:
@@ -64,6 +69,17 @@ def keep_bright(bgr: np.ndarray) -> np.ndarray:
     return np.rint(bgr * ramp[value][:, :, None]).astype(np.uint8)
 
 
+def trim_sides(line: np.ndarray) -> np.ndarray:
+    """Cut off the empty ends of a cleaned line: AsterNet garbles a short text in a wide empty strip."""
+    value = line.max(axis=2)
+    bright = value >= max(60.0, 0.7 * float(np.percentile(value, 99.5)))
+    columns = np.flatnonzero(np.count_nonzero(bright, axis=0) >= 2)
+    if columns.size == 0:
+        return line
+    margin = round(0.3 * line.shape[0])
+    return line[:, max(0, int(columns[0]) - margin) : int(columns[-1]) + 1 + margin]
+
+
 def _variations(line: np.ndarray) -> list[np.ndarray]:
     """The same line in slightly different positions and widths: a wrong accent rarely survives all of them."""
     height, width = line.shape[:2]
@@ -73,7 +89,7 @@ def _variations(line: np.ndarray) -> list[np.ndarray]:
         return cv2.copyMakeBorder(line, top, bottom, 0, 0, cv2.BORDER_CONSTANT)
 
     narrow = cv2.resize(line, (max(8, int(0.94 * width)), height), interpolation=cv2.INTER_AREA)
-    return [line, framed(pad, 0), framed(0, pad), framed(pad, pad), narrow]
+    return [line, framed(pad, 0), framed(0, pad), narrow, framed(pad, pad)]
 
 
 def _is_cjk(ch: str) -> bool:
@@ -138,7 +154,11 @@ def vote(readings: list[LineRead], cross: str) -> LineRead:
 
 
 def decide_line(
-    readings: list[LineRead], cross: LineRead, min_confidence: float, faint: bool = False
+    readings: list[LineRead],
+    cross: LineRead,
+    min_confidence: float,
+    faint: bool = False,
+    respell: Callable[[str, list[LineRead]], str] | None = None,
 ) -> LineRead | None:
     """One line from several AsterNet readings and the multilingual one; None when it is no Vietnamese text."""
     if is_foreign_line(cross):
@@ -146,7 +166,10 @@ def decide_line(
     readings = [r for r in readings if r.text.strip()] or [LineRead("", 0.0)]
     best = vote(readings, cross.text)
     if agreement(best.text, cross.text) >= AGREE:
-        text = reconcile(best.text, cross.text)
+        text = best.text
+        if respell is not None:
+            text = respell(text, [r for r in readings if agreement(r.text, text) >= 0.8])
+        text = reconcile(text, cross.text)
         confidence = FAINT_CONFIDENCE if faint else max(best.confidence, cross.confidence)
         # One or two letters are easily seen in a picture ("Ừ" is a real line too): let the user judge
         if len(_letters(text)) <= 2 and min(best.confidence, cross.confidence) < 0.8:
@@ -217,14 +240,37 @@ def join_lines(lines: list[LineRead]) -> tuple[str, float]:
     return text, min(line.confidence for line in lines)
 
 
-class StableCueReader:
-    """Finds and reads the Vietnamese lines of one cue."""
+def _inside(a: Box, b: Box) -> bool:
+    slack = 0.1 * (b[3] - b[1])
+    return a[0] >= b[0] - slack and a[1] >= b[1] - slack and a[2] <= b[2] + slack and a[3] <= b[3] + slack
 
-    def __init__(self, provider_code: str, recognizer: VietnameseLineRecognizer) -> None:
-        common = {"Global.log_level": "error", "Global.use_cls": False}
+
+def is_overlay(cross: LineRead, box: Box, faint: bool, overlays: list[LineRead]) -> bool:
+    """The row shows (a piece of) a watermark that stays on screen during the whole video."""
+    letters = _letters(cross.text)
+    for overlay in overlays:
+        if _shared(box[1], box[3], overlay.box[1], overlay.box[3]) < 0.5:
+            continue
+        height = overlay.box[3] - overlay.box[1]
+        if not faint:
+            # A subtitle may use the same words on the same row: only the overlay itself has its exact extent
+            same_place = max(abs(box[0] - overlay.box[0]), abs(box[2] - overlay.box[2])) <= height
+            if same_place and agreement(cross.text, overlay.text) >= 0.75:
+                return True
+        elif _shared(box[0], box[2], overlay.box[0], overlay.box[2]) >= 0.5:
+            blocks = SequenceMatcher(None, letters, _letters(overlay.text), autojunk=False).get_matching_blocks()
+            if sum(b.size for b in blocks if b.size >= 2) >= 0.4 * len(letters):
+                return True
+    return False
+
+
+class StableCueReader:
+    """Finds and reads the Vietnamese lines of one cue. `read` may be called from several threads."""
+
+    def __init__(self, provider_code: str) -> None:
         self._detector = RapidOCR(
             params={
-                **common,
+                **_QUIET,
                 "Global.use_rec": False,
                 "Det.limit_side_len": DETECT_MAX_SIDE,
                 "Det.limit_type": "max",
@@ -232,64 +278,105 @@ class StableCueReader:
                 "EngineConfig.onnxruntime.use_cuda": provider_code == "cuda",
             }
         )
-        # Line widths change all the time, which DirectML answers with a shader rebuild: stay on the CPU
-        self._cross = RapidOCR(params={**common, "Global.use_det": False})
-        self._vietnamese = recognizer
+        self._detector_lock = threading.Lock()  # DirectML sessions must not run twice at the same time
+        self._local = threading.local()
+        self._vietnamese = VietnameseLineRecognizer(threads=1)
+        self._speller = Speller(self._vietnamese.chars)
+        self._overlays: list[LineRead] = []
+
+    def learn_overlays(self, image: np.ndarray) -> None:
+        """Remember the text of static_overlay.static_overlay_image, so that later cues leave it out."""
+        self._overlays = []
+        for box in self._find_rows(image, 0, image.shape):
+            cross = self._cross_read(image[box[1] : box[3], box[0] : box[2]])
+            if cross.confidence >= 0.7 and len(_letters(cross.text)) >= 4:
+                self._overlays.append(LineRead(cross.text, cross.confidence, box))
 
     def read(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> tuple[str, float]:
         """Text and confidence of a cue; an empty text means that no Vietnamese line was found."""
         lines = self._read_bright_text(raw, darkest, min_confidence)
         if not lines:
             negative = cv2.bitwise_not(raw)  # dark letters on a light box
-            lines = self._read_rows(self._find_rows(negative, 0, raw.shape), negative, negative, min_confidence)
+            lines = self._read_images([(negative, 0)], negative, negative, min_confidence)
         return join_lines(lines)
 
     def _read_bright_text(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> list[LineRead]:
-        width = raw.shape[1]
-        left, right = int(0.2 * width), int(0.8 * width)
         # The detector can miss the first word in one image and find it in the other
         cleaned = remove_border_background(darkest)
-        rows: list[Box] = []
-        for image in (keep_bright(cleaned), cleaned, darkest):
-            rows += [r for r in self._find_rows(image, 0, raw.shape) if not any(_nearly_equal(r, q) for q in rows)]
-        lines = merge_lines(self._read_rows(rows, raw, darkest, min_confidence))
-        for search, offset in ((darkest[:, left:right], left), (raw, 0)):
+        lines = self._read_images(
+            [(keep_bright(cleaned), 0), (cleaned, 0), (darkest, 0)], raw, darkest, min_confidence
+        )
+        left, right = int(0.2 * raw.shape[1]), int(0.8 * raw.shape[1])
+        for search in ((darkest[:, left:right], left), (raw, 0)):
             if any(line.confidence > DOUBTFUL_CONFIDENCE for line in lines):
                 break
-            more = self._read_rows(self._find_rows(search, offset, raw.shape), raw, darkest, min_confidence)
-            lines = merge_lines(lines + more)
+            lines = merge_lines(lines + self._read_images([search], raw, darkest, min_confidence))
         return lines
+
+    def _read_images(
+        self, images: list[tuple[np.ndarray, int]], raw: np.ndarray, darkest: np.ndarray, min_confidence: float
+    ) -> list[LineRead]:
+        """Read every row found in any of the images (each with its x offset); the rest is not read twice."""
+        lines: list[LineRead] = []
+        seen: list[Box] = []
+        settled: list[Box] = []  # rows whose content is certain
+        for image, offset in images:
+            for box in self._find_rows(image, offset, raw.shape):
+                if any(_nearly_equal(box, b) for b in seen) or any(_inside(box, b) for b in settled):
+                    continue
+                seen.append(box)
+                line, certain = self._read_row(box, raw, darkest, min_confidence)
+                if certain:
+                    settled.append(box)
+                if line is not None:
+                    lines.append(line)
+        return merge_lines(lines)
+
+    def _read_row(
+        self, box: Box, raw: np.ndarray, darkest: np.ndarray, min_confidence: float
+    ) -> tuple[LineRead | None, bool]:
+        """The Vietnamese line in this box, if any, and whether its content is certain."""
+        x1, y1, x2, y2 = box
+        strip = darkest[y1:y2, x1:x2]
+        clean = keep_bright(remove_border_background(strip))
+        value = clean.max(axis=2)  # brightness of the strongest colour: red and blue text count as bright
+        faint = float(np.percentile(value, 99)) < FAINT
+        cross = self._cross_read(clean)
+        if not cross.text:
+            cross = self._cross_read(strip)  # letters without an outline were painted over
+        if is_foreign_line(cross) or is_overlay(cross, box, faint, self._overlays):
+            return None, True
+
+        readings = [self._vietnamese_read(image) for image in _variations(trim_sides(clean))]
+        if max(agreement(r.text, cross.text) for r in readings) < 0.8:
+            others = (strip, raw[y1:y2, x1:x2], cv2.cvtColor(value, cv2.COLOR_GRAY2BGR))
+            readings += [self._vietnamese_read(image) for image in others]
+        line = decide_line(readings, cross, min_confidence, faint, self._respell)
+        if line is None:
+            return None, False
+        return LineRead(line.text, line.confidence, box), line.confidence >= 0.97
+
+    def _vietnamese_read(self, image: np.ndarray) -> LineRead:
+        log_probs = self._vietnamese.log_probs(image)
+        return LineRead(*self._vietnamese.decode(log_probs), log_probs=log_probs)
+
+    def _respell(self, text: str, readings: list[LineRead]) -> str:
+        return self._speller.respell(text, [(r.text, r.log_probs) for r in readings if r.log_probs is not None])
 
     def _cross_read(self, strip: np.ndarray) -> LineRead:
-        found = self._cross(strip, use_det=False, use_cls=False, use_rec=True)
+        recognizer = getattr(self._local, "recognizer", None)
+        if recognizer is None:
+            # Line widths change all the time, which DirectML answers with a shader rebuild: stay on the CPU
+            threads = {"EngineConfig.onnxruntime.intra_op_num_threads": 1}
+            recognizer = self._local.recognizer = RapidOCR(params={**_QUIET, **threads, "Global.use_det": False})
+        found = recognizer(strip, use_det=False, use_cls=False, use_rec=True)
         return LineRead(found.txts[0], float(found.scores[0])) if found.txts else LineRead("", 0.0)
-
-    def _read_rows(
-        self, rows: list[Box], raw: np.ndarray, darkest: np.ndarray, min_confidence: float
-    ) -> list[LineRead]:
-        lines: list[LineRead] = []
-        for x1, y1, x2, y2 in rows:
-            strip = darkest[y1:y2, x1:x2]
-            clean = keep_bright(remove_border_background(strip))
-            cross = self._cross_read(clean)
-            if not cross.text:
-                cross = self._cross_read(strip)  # letters without an outline were painted over
-            if is_foreign_line(cross):
-                continue
-            value = clean.max(axis=2)  # brightness of the strongest colour: red and blue text count as bright
-            readings = [LineRead(*self._vietnamese.recognize_line(image)) for image in _variations(clean)]
-            if max(agreement(r.text, cross.text) for r in readings) < 0.8:
-                others = (strip, raw[y1:y2, x1:x2], cv2.cvtColor(value, cv2.COLOR_GRAY2BGR))
-                readings += [LineRead(*self._vietnamese.recognize_line(image)) for image in others]
-            line = decide_line(readings, cross, min_confidence, faint=float(np.percentile(value, 99)) < FAINT)
-            if line is not None:
-                lines.append(LineRead(line.text, line.confidence, (x1, y1, x2, y2)))
-        return lines
 
     def _find_rows(self, image: np.ndarray, offset: int, shape: tuple[int, ...]) -> list[Box]:
         """Text rows from top to bottom in the coordinates of the full crop; boxes of one row are joined."""
         height, width = shape[:2]
-        out = self._detector(image, use_det=True, use_cls=False, use_rec=False, unclip_ratio=1.6)
+        with self._detector_lock:
+            out = self._detector(image, use_det=True, use_cls=False, use_rec=False, unclip_ratio=1.6)
         rows: list[list[float]] = []
         boxes = [] if out.boxes is None else [np.asarray(b, dtype=np.float32) for b in out.boxes]
         for box in sorted(boxes, key=lambda b: float(b[:, 0].min())):

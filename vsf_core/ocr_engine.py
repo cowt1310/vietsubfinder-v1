@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 import cv2
 import numpy as np
@@ -37,6 +38,7 @@ class SubtitleOCREngine:
         self._engine: RapidOCR | None = None
         self._vi_rec: VietnameseLineRecognizer | None = None
         self._cue_reader: StableCueReader | None = None
+        self._cue_reader_lock = threading.Lock()
 
         if language != "images_only":
             self._engine = self._init_rapidocr(language, self.provider_code)
@@ -239,10 +241,19 @@ class SubtitleOCREngine:
         return "", 0.0
 
     def recognize_cue(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float = 0.45) -> tuple[str, float]:
-        """Vietnamese only: read a cue from what stayed the same on screen; see stable_reader.py."""
-        if self._cue_reader is None:
-            self._cue_reader = StableCueReader(self.provider_code, self._vi_rec)
-        return self._cue_reader.read(raw, darkest, min_confidence)
+        """Vietnamese only: read a cue from what stayed the same on screen; see stable_reader.py. Thread-safe."""
+        return self._stable_reader().read(raw, darkest, min_confidence)
+
+    def learn_overlays(self, image: np.ndarray | None) -> None:
+        """Set the permanent watermark that recognize_cue leaves out (None: there is none to learn)."""
+        if image is not None:
+            self._stable_reader().learn_overlays(image)
+
+    def _stable_reader(self) -> StableCueReader:
+        with self._cue_reader_lock:
+            if self._cue_reader is None:
+                self._cue_reader = StableCueReader(self.provider_code)
+            return self._cue_reader
 
     def recognize_crop(
         self,
