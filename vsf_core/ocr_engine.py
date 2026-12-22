@@ -8,6 +8,7 @@ import numpy as np
 import onnxruntime as ort
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
+from vsf_core.stable_reader import StableCueReader
 from vsf_core.vi_recognizer import VietnameseLineRecognizer
 
 
@@ -35,6 +36,7 @@ class SubtitleOCREngine:
         self.provider_code, self.device_label = detect_compute_provider(prefer_gpu)
         self._engine: RapidOCR | None = None
         self._vi_rec: VietnameseLineRecognizer | None = None
+        self._cue_reader: StableCueReader | None = None
 
         if language != "images_only":
             self._engine = self._init_rapidocr(language, self.provider_code)
@@ -235,6 +237,12 @@ class SubtitleOCREngine:
                             return self._extract_vi_lines_from_boxes(sub_crop, pad_boxes, pad_v, effective_min_conf)
 
         return "", 0.0
+
+    def recognize_cue(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float = 0.45) -> tuple[str, float]:
+        """Vietnamese only: read a cue from what stayed the same on screen; see stable_reader.py."""
+        if self._cue_reader is None:
+            self._cue_reader = StableCueReader(self.provider_code, self._vi_rec)
+        return self._cue_reader.read(raw, darkest, min_confidence)
 
     def recognize_crop(
         self,

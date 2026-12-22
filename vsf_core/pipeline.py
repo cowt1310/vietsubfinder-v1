@@ -15,6 +15,7 @@ from vsf_core.cleaner import strip_vietnamese_accents, vietnamese_cleanliness_sc
 from vsf_core.detector import apply_kmeans_text_filter, iter_subtitle_segments
 from vsf_core.models import ScanConfig, SubtitleEntry, ms_to_srt_timestamp
 from vsf_core.ocr_engine import SubtitleOCREngine
+from vsf_core.original_detector import iter_original_segments
 from vsf_core.vision_cleaner import encode_crop_jpeg
 
 
@@ -233,6 +234,10 @@ def run_extraction_pipeline(
       - on_entry_updated(merged_last_subtitle_entry)
       - should_cancel() -> bool
     """
+    detectors = {"default": iter_subtitle_segments, "original": iter_original_segments}
+    if config.detector not in detectors:
+        raise ValueError(f"Unknown detector: {config.detector!r}")
+
     engine = ocr_engine or SubtitleOCREngine(
         language=config.language,
         prefer_gpu=config.prefer_gpu,
@@ -256,7 +261,7 @@ def run_extraction_pipeline(
     def detector_should_cancel() -> bool:
         return stop_detector.is_set() or bool(should_cancel and should_cancel())
 
-    segments = iter_subtitle_segments(
+    segments = detectors[config.detector](
         video_path=video_path,
         config=config,
         progress_cb=handle_detector_progress,
@@ -271,6 +276,10 @@ def run_extraction_pipeline(
             img_counter += 1
             text = f"[Sub_{img_counter:04d}]"
             conf = 1.0
+        elif config.language == "vi" and seg.darkest_crop_bgr is not None:
+            text, conf = engine.recognize_cue(raw_color, seg.darkest_crop_bgr, config.min_ocr_confidence)
+            if not text:
+                continue
         else:
             text, conf = _ocr_frame(engine, config, seg.frame_crop_bgr, raw_color)
 

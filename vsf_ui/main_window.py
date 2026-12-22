@@ -418,6 +418,16 @@ class MainWindow(QMainWindow):
         checks_grid.addWidget(self.chk_use_gpu, 0, 0)
         checks_grid.addWidget(self.chk_kmeans, 0, 1)
         checks_grid.addWidget(self.chk_save_imgs, 1, 0)
+
+        self.chk_original_rules = QCheckBox("Dò sub theo luật bản gốc (C++)")
+        self.chk_original_rules.setChecked(False)
+        self.chk_original_rules.setToolTip(
+            "Chỉ nhận chữ đứng yên ít nhất 8 khung hình và nằm giữa màn hình, giống VideoSubFinder gốc.\n"
+            "Ít rác hơn và không cắt đôi câu dài, nhưng xét mọi khung hình nên không dùng ô Lấy mẫu (FPS).\n"
+            "Tiếng Việt: tự bỏ dòng chữ Trung và watermark mờ. Sub lệch trái/phải: hãy tắt ô này."
+        )
+        self.chk_original_rules.toggled.connect(self.spin_sample_fps.setDisabled)
+        checks_grid.addWidget(self.chk_original_rules, 1, 1)
         opts_outer.addLayout(checks_grid)
 
         left_layout.addWidget(opts_frame)
@@ -590,6 +600,7 @@ class MainWindow(QMainWindow):
             self.chk_use_gpu,
             self.chk_kmeans,
             self.chk_save_imgs,
+            self.chk_original_rules,
             self.btn_start,
             self.btn_stop,
             self.btn_clean_subs,
@@ -800,6 +811,7 @@ class MainWindow(QMainWindow):
             min_ocr_confidence=float(self.spin_conf.value()),
             prefer_gpu=self.chk_use_gpu.isChecked(),
             save_images_dir=save_imgs_dir,
+            detector="original" if self.chk_original_rules.isChecked() else "default",
         )
 
         self.progress_bar.setValue(0)

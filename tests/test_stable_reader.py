@@ -1,0 +1,152 @@
+"""Decisions of the reader that combines AsterNet with the multilingual recognizer."""
+
+import cv2
+import numpy as np
+
+from vsf_core.stable_reader import (
+    DOUBTFUL_CONFIDENCE,
+    FAINT_CONFIDENCE,
+    LineRead,
+    agreement,
+    decide_line,
+    is_foreign_line,
+    join_lines,
+    keep_bright,
+    merge_lines,
+    reconcile,
+    remove_border_background,
+)
+
+
+def test_chinese_line_is_left_out_even_with_a_latin_watermark_behind_it():
+    assert is_foreign_line(LineRead("我们去吧", 1.0))
+    assert is_foreign_line(LineRead("Website duy nhat你听好了tai SITE.COM", 0.9))
+    assert not is_foreign_line(LineRead("Chúng ta đi nào", 0.99))
+    assert not is_foreign_line(LineRead("一", 0.3))
+    assert decide_line([LineRead("H11]ZPB", 0.95)], LineRead("我们去吧", 1.0), 0.45) is None
+
+
+def test_reading_confirmed_by_the_other_recognizer_wins_over_a_garbled_one():
+    line = decide_line(
+        [LineRead("COg O ANO CH LASEW", 0.97), LineRead("Chúng ta cùng rời khỏi đây", 0.9)],
+        LineRead("Chúng ta cung ri khi đây", 0.92),
+        0.45,
+    )
+    assert line.text == "Chúng ta cùng rời khỏi đây"
+    assert line.confidence > 0.72
+
+
+def test_line_that_only_one_recognizer_can_read_is_kept_for_review():
+    only_vietnamese = decide_line([LineRead("Đừng bỏ ta lại", 0.97)], LineRead("", 0.0), 0.45)
+    only_other = decide_line([LineRead("x7/", 0.3)], LineRead("Dng b ta li", 0.95), 0.45)
+    assert (only_vietnamese.text, only_vietnamese.confidence) == ("Đừng bỏ ta lại", DOUBTFUL_CONFIDENCE)
+    assert (only_other.text, only_other.confidence) == ("Dng b ta li", DOUBTFUL_CONFIDENCE)
+
+
+def test_line_only_the_multilingual_recognizer_sees_is_kept_for_review():
+    assert decide_line([LineRead("", 0.0)], LineRead("Vâng a", 0.92), 0.45) == LineRead("Vâng a", DOUBTFUL_CONFIDENCE)
+
+
+def test_picture_noise_is_dropped():
+    assert decide_line([LineRead("5 MM]", 0.45), LineRead("", 0.0)], LineRead("", 0.0), 0.45) is None
+
+
+def test_missing_tone_mark_and_punctuation_come_from_the_second_reading():
+    assert reconcile("Ta đưa người về nhà", "Ta đưa ngươi v nhà") == "Ta đưa ngươi về nhà"
+    assert reconcile("Khiến người ta thương:", "Khin ngưi ta thương") == "Khiến người ta thương"
+    assert reconcile('Tránh ra, đừng cản "ta!', "Tránh ra, đng cn ta!") == "Tránh ra, đừng cản ta!"
+    assert reconcile("Ta..", "Ta...") == "Ta..."
+
+
+def test_agreement_ignores_accents():
+    assert agreement("Đúng là lấy trứng chọi đá", "Đúng là ly trng chi đá") > 0.85
+    assert agreement("Giữa trời", "xj4 7PN") < 0.4
+
+
+def test_bright_scene_behind_outlined_text_becomes_black_and_letters_stay():
+    image = np.full((60, 300, 3), 235, np.uint8)
+    letters = np.zeros((60, 300), np.uint8)
+    cv2.putText(letters, "HELLO", (40, 45), cv2.FONT_HERSHEY_SIMPLEX, 1.4, 255, 3)
+    image[cv2.dilate(letters, np.ones((9, 9), np.uint8)) > 0] = (90, 20, 10)
+    image[letters > 0] = 255
+    cleaned = remove_border_background(image)
+    assert cleaned[5, 5].max() == 0 and cleaned[55, 290].max() == 0
+    assert (cleaned[letters > 0].min(axis=1) == 255).mean() > 0.99
+
+
+def test_faint_watermark_is_dropped_but_a_dim_line_both_can_read_stays():
+    watermark = LineRead("Website duy nhat, nhanh nhat tai SITE", 0.99)
+    assert decide_line([LineRead("ab c", 0.2)], watermark, 0.45, faint=True) is None
+    assert decide_line([LineRead("Chờ ta với", 0.9)], LineRead("Ch ta vi", 0.9), 0.45, faint=True).text == "Chờ ta với"
+
+
+def test_spelling_seen_by_most_readings_wins():
+    readings = [LineRead("Vận sư huynh", 0.99), LineRead("Vạn sư huynh", 0.98), LineRead("Vạn sư huynh", 0.97)]
+    assert decide_line(readings, LineRead("Vn sư huynh", 0.97), 0.45).text == "Vạn sư huynh"
+
+
+def test_one_letter_read_with_little_confidence_is_marked_for_review():
+    assert decide_line([LineRead("Ừ", 0.46)], LineRead("ù", 0.7), 0.45) == LineRead("Ừ", DOUBTFUL_CONFIDENCE)
+    assert decide_line([LineRead("m", 0.51)], LineRead("m", 0.6), 0.45, faint=True) is None
+    assert decide_line([LineRead("m", 0.51)], LineRead("x", 0.6), 0.45) is None
+    assert decide_line([LineRead("Ừ", 0.97)], LineRead("U", 0.95), 0.45).text == "Ừ"
+
+
+def test_reading_without_any_letter_is_no_line():
+    assert decide_line([LineRead("...", 0.9)], LineRead("", 0.0), 0.45) is None
+
+
+def test_more_complete_reading_of_the_same_row_wins_and_other_rows_are_added():
+    first = [LineRead("ta nói nhé", 0.99, (300, 50, 500, 90)), LineRead("dòng hai", 0.98, (300, 100, 500, 140))]
+    second = [LineRead("Vậy ta nói nhé", 0.98, (200, 45, 505, 92)), LineRead("dòng một", 0.97, (300, 0, 500, 40))]
+    assert [line.text for line in merge_lines(first + second)] == ["dòng một", "Vậy ta nói nhé", "dòng hai"]
+
+
+def test_garbled_longer_reading_does_not_replace_a_sure_one():
+    lines = [LineRead("Chàng ấy", 0.98, (0, 50, 200, 90)), LineRead("Chàng ày bàm gọ", 0.79, (0, 20, 260, 110))]
+    assert [line.text for line in merge_lines(lines)] == ["Chàng ấy"]
+
+
+def test_short_doubtful_mark_next_to_a_sure_line_is_dropped():
+    lines = [LineRead("Đi thôi", 0.98, (0, 50, 200, 90)), LineRead("c", DOUBTFUL_CONFIDENCE, (0, 0, 20, 30))]
+    assert [line.text for line in merge_lines(lines)] == ["Đi thôi"]
+
+
+def test_parts_of_one_row_are_joined_in_reading_order():
+    lines = [LineRead("ngươi là", 0.98, (100, 50, 200, 90)), LineRead("Ý", 0.9, (60, 42, 85, 88))]
+    assert join_lines(merge_lines(lines)) == ("Ý ngươi là", 0.9)
+
+
+def test_translucent_watermark_on_the_subtitle_row_disappears_but_grey_subtitles_stay():
+    image = np.zeros((60, 900, 3), np.uint8)
+    image[20:45, 50:850:9] = 110  # watermark across the whole row
+    image[15:45, 440:460] = 255  # one short word
+    cleaned = keep_bright(image)
+    assert cleaned[:, :430].max() == 0
+    assert (cleaned[15:45, 440:460] == 255).all()
+
+    grey = np.zeros((60, 900, 3), np.uint8)
+    grey[20:45, 50:850:9] = 150
+    assert (keep_bright(grey) == grey).all()
+
+
+def test_clean_reading_beats_a_longer_one_mixed_with_the_background():
+    lines = [LineRead("Cô Vần A", 0.94, (762, 106, 1361, 175)), LineRead("Cô Vân", 0.987, (759, 95, 969, 183))]
+    assert [line.text for line in merge_lines(lines)] == ["Cô Vân"]
+
+
+def test_faint_line_is_marked_and_gives_way_to_a_bright_one():
+    faint = decide_line([LineRead("Chờ ta với", 0.99)], LineRead("Ch ta vi", 0.9), 0.45, faint=True)
+    assert faint == LineRead("Chờ ta với", FAINT_CONFIDENCE)
+    bright = LineRead("Đi thôi", 0.98, (300, 50, 500, 90))
+    assert merge_lines([LineRead(faint.text, faint.confidence, (0, 50, 200, 90)), bright]) == [bright]
+
+
+def test_marks_of_one_or_two_letters_that_are_no_syllable_are_dropped():
+    assert decide_line([LineRead("zđ", 0.5)], LineRead("zd", 0.6), 0.45) is None
+    assert decide_line([LineRead("OK", 0.95)], LineRead("OK", 0.95), 0.45).text == "OK"
+
+
+def test_tiny_second_row_next_to_a_sure_line_is_dropped():
+    lines = [LineRead("Vạn tiền bối!", 0.98, (0, 50, 200, 90)), LineRead("e", 0.99, (90, 100, 110, 130))]
+    assert [line.text for line in merge_lines(lines)] == ["Vạn tiền bối!"]

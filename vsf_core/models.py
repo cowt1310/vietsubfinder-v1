@@ -70,6 +70,7 @@ class ScanConfig:
     min_ocr_confidence: float = 0.45
     prefer_gpu: bool = True
     save_images_dir: str = ""
+    detector: str = "default"  # "default" | "original" (rules of the C++ VideoSubFinder)
 
 
 @dataclass(slots=True)
@@ -82,6 +83,8 @@ class CandidateSegment:
     raw_crop_bgr: np.ndarray | None = None
     # Other raw frames of the same cue, OCR'd only when the main frame reads empty or garbled
     alt_raw_crops: list[np.ndarray] = field(default_factory=list)
+    # Darkest value of every pixel while the cue was visible (detector "original" only)
+    darkest_crop_bgr: np.ndarray | None = None
 
 
 @dataclass(slots=True)

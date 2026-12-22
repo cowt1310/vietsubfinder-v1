@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import multiprocessing
 from pathlib import Path
 import sys
 
@@ -50,6 +51,7 @@ def run_cli(args: argparse.Namespace) -> int:
         language=args.lang,
         use_kmeans_filter=args.kmeans,
         prefer_gpu=not args.cpu,
+        detector=args.detector,
     )
 
     engine = SubtitleOCREngine(language=cfg.language, prefer_gpu=cfg.prefer_gpu)
@@ -107,6 +109,12 @@ def main() -> int:
         choices=["vi", "multi", "latin", "korean", "images_only"],
     )
     parser.add_argument("--fps", type=float, default=15.0, help="Tốc độ lấy mẫu khung hình (mặc định 15 FPS, giống giao diện)")
+    parser.add_argument(
+        "--detector",
+        default="default",
+        choices=["default", "original"],
+        help="Bộ dò sub: default (bản Python) hoặc original (theo luật bản C++ gốc)",
+    )
     parser.add_argument("--kmeans", action="store_true", help="Bật lọc nền K-Means trước khi OCR")
     parser.add_argument("--cpu", action="store_true", help="Ép chạy bằng CPU thay vì GPU DirectML")
     parser.add_argument("--top", type=float, default=0.72, help="Tỷ lệ cạnh trên vùng ROI (0.0 - 1.0)")
@@ -124,5 +132,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()  # the packaged .exe starts scan processes from itself
     raise SystemExit(main())
 

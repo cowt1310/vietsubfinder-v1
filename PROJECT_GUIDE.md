@@ -43,6 +43,8 @@ d:\VideoSubFinder\
 ├── vsf_core/                           # Tầng xử lý lõi (không phụ thuộc PySide6)
 │   ├── models.py                       # Dataclass: ROIBox, ScanConfig, CandidateSegment, SubtitleEntry
 │   ├── detector.py                     # Dò phân đoạn chữ + Ring Buffer + AnchorMask tinh chỉnh biên + K-Means
+│   ├── original_detector.py            # Chế độ dò theo luật bản C++ gốc (ScanConfig.detector="original", mặc định TẮT)
+│   ├── stable_reader.py                # Đọc câu tiếng Việt cho chế độ trên: xóa nền động, đối chiếu 2 bộ đọc
 │   ├── ocr_engine.py                   # RapidOCR DBNet (GPU DirectML) + gom dòng + zoom 1 từ + AsterNet/PP-OCR
 │   ├── vi_recognizer.py                # AsterNet BiLSTM+CTC tiếng Việt trên CPU AVX2
 │   ├── pipeline.py                     # Luồng kết nối detector -> OCR -> Raw<->KMeans fallback -> gom trùng live
@@ -93,6 +95,18 @@ d:\VideoSubFinder\
    - **Ngôn ngữ `"vi"`:** `RapidOCR` chạy **DBNet** (`use_det=True, use_rec=False`) trên **DirectML GPU** (hoặc CUDA/CPU) để tìm box chữ, gom box theo từng hàng dọc và cụm từ ngang -> cắt từng dòng chuyển vào **`VietnameseLineRecognizer` (AsterNet ONNX)** chạy trên **`CPUExecutionProvider`** (với `prepare_hardsub_line_rgb` chuẩn hóa nền trắng chữ đen và giới hạn chiều rộng `<= 1024px`). Nếu banner rộng mà DBNet bỏ sót chữ 1–2 từ, `_recognize_vietnamese_crop` tự zoom 60% vùng giữa kèm padding dọc tỷ lệ và chạy lại DBNet.
    - **Fallback bổ sung (`pipeline.py`):** Nếu ảnh chính (Raw hoặc đã qua `apply_kmeans_text_filter`) cho kết quả rỗng hoặc suy giảm (`conf < 0.80`, quá ngắn `<= 2` ký tự, hoặc điểm sạch tiếng Việt `< 0.65`) — và khi dùng Raw thấy có dấu hiệu viền chữ `_has_outlined_subtitle_signature` — pipeline tự chạy thử bản ảnh còn lại (`KMeans <-> Raw`), chấm điểm `_ocr_quality_score` để giữ bản sạch hơn.
    - **Lưu cache & Gộp trùng trực tuyến:** Mã hóa ảnh màu gốc `raw_crop_bgr` thành JPEG bytes (`crop_jpeg`) giữ trong `SubtitleEntry` trên RAM; nếu đoạn kế tiếp cách `<= merge_gap_ms` (`450ms`) và `are_texts_equivalent` khớp nhau (không gộp 2 câu sạch `score >= 0.90` khác nhau cả 1 từ nguyên vẹn), pipeline gộp mốc thời gian và giữ bản OCR tốt hơn.
+
+#### A2. Chế độ dò theo luật bản gốc (`vsf_core/original_detector.py`, chọn bằng `detector="original"`)
+- Chuyển từ `IPAlgorithms.cpp`/`SSAlgorithms.cpp` của VideoSubFinder C++ (GPLv2), hằng số lấy từ `general.cfg` mặc định, căn giữa.
+- Chữ chỉ được nhận khi nét và độ sáng đứng yên 8 khung liên tiếp; không bao giờ cắt câu theo độ dài. Câu ngắn hơn 8 khung bị bỏ.
+- Đã đối chiếu với bản C++ biên dịch thật (22/12/2026): mặt nạ chữ từng khung và mốc giờ trùng khớp trên 46 clip tổng hợp 640x360.
+- Khác bản gốc có chủ ý: khung lớn hơn 1280x720 được phân tích ở cỡ đó (`MAX_WORK_WIDTH`, `MAX_WORK_HEIGHT`), bỏ khung không có nét rõ (`MIN_EDGE_PEAK`), giữ câu còn trên màn hình khi hết đoạn quét.
+- Đoạn quét dài hơn 2 phút được chia khúc 60 giây chạy trên nhiều tiến trình (`_scan_parallel`); kết quả giống hệt chạy một tiến trình (có test).
+- **Đọc chữ (`vsf_core/stable_reader.py`, chỉ tiếng Việt):** bộ dò đưa thêm `darkest_crop_bgr` (giá trị tối nhất của từng điểm ảnh khi câu còn hiện), nên cảnh chuyển động phía sau tối đi còn chữ sáng giữ nguyên. Vùng sáng chạm mép ảnh cũng bị tô đen.
+- Mỗi dòng được đọc bằng AsterNet và bộ đọc đa ngôn ngữ PP-OCRv6. Hai bên khớp thì chắc chắn; dòng Trung/Nhật/Hàn và watermark mờ (`FAINT`) bị bỏ; chỉ một bên đọc được thì giữ với độ tự tin 0.5 để soát tay.
+- DBNet ở đây dùng ảnh cạnh dài tối đa 1280 (`DETECT_MAX_SIDE`), nhanh hơn mặc định của RapidOCR (phóng cạnh ngắn lên 736).
+- Giới hạn: sub lệch hẳn trái/phải bị luật căn giữa bỏ qua, dùng chế độ mặc định cho video đó.
+- Khi sửa `original_detector.py`, giữ nguyên thứ tự luật và hằng số; đừng "tối ưu" mà không đối chiếu lại.
 
 ### B. Làm Sạch & AI Vision / Text (`cleaner.py`, `ai_cleaner.py`, `vision_cleaner.py`)
 1. **Tầng 1 — Offline (`clean_subtitles_offline`):**

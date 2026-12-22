@@ -13,6 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from vsf_core.detector import VideoMetadata
 from vsf_core.exporter import format_srt, parse_srt
 from vsf_core.models import SubtitleEntry, ms_to_srt_timestamp, srt_timestamp_to_ms
 import vsf_ui.main_window as mw_mod
@@ -138,3 +139,21 @@ def test_close_asks_before_losing_unexported_rows(monkeypatch: pytest.MonkeyPatc
         assert not asked and ev2.isAccepted()
     finally:
         win.deleteLater()
+
+
+def test_original_rules_checkbox_selects_detector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    win = MainWindow()
+    try:
+        configs = []
+        monkeypatch.setattr(mw_mod, "ExtractionWorker", lambda path, cfg, *a, **k: configs.append(cfg))
+        monkeypatch.setattr(win, "_start_worker", lambda worker: None)
+        win._video_meta = VideoMetadata(str(tmp_path / "film.mp4"), 1920, 1080, 25.0, 100, 4000)
+        win.on_start_scan()
+        win.chk_original_rules.setChecked(True)
+        win.on_start_scan()
+        assert [c.detector for c in configs] == ["default", "original"]
+        assert not win.spin_sample_fps.isEnabled()
+    finally:
+        win.close()
