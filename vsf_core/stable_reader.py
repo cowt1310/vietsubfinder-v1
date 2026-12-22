@@ -86,9 +86,10 @@ def clean_line(picture: np.ndarray, box: Box) -> np.ndarray:
     above, below = max(0, y1 - int(0.3 * height)), min(picture.shape[0], y2 + int(0.3 * height))
     around = keep_bright(picture[above:below, x1:x2])
     value = around.max(axis=2)
-    count, labels, stats, _ = cv2.connectedComponentsWithStats((value > 0.6 * brightest).astype(np.uint8), connectivity=4)
+    bright = (value > 0.6 * brightest).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(bright, connectivity=4)
     top, bottom = y1 - above, y2 - above
-    share_inside = np.bincount(labels[top:bottom].ravel(), minlength=count) / stats[:, cv2.CC_STAT_AREA]
+    share_inside = np.bincount(labels[top:bottom].ravel(), minlength=count) / np.maximum(stats[:, cv2.CC_STAT_AREA], 1)
     for i in range(1, count):
         x, y, w, h, area = stats[i]
         cut = (y <= top or y + h >= bottom) and share_inside[i] >= 0.3

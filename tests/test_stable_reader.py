@@ -1,5 +1,7 @@
 """Decisions of the reader that combines AsterNet with the multilingual recognizer."""
 
+import warnings
+
 import cv2
 import numpy as np
 
@@ -269,3 +271,12 @@ def test_dot_that_touches_the_edge_of_the_box_belongs_to_its_letter():
     assert line.shape == (50, 160, 3)
     assert line[48, 45].min() > 200
     assert line[45, 155].max() == 0
+
+
+def test_white_letters_on_strong_blue_are_cleaned_without_a_warning():
+    picture = np.zeros((60, 100, 3), np.uint8)
+    picture[:] = (255, 0, 0)
+    picture[25:40, 40:50] = 255
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert clean_line(picture, (10, 10, 90, 50))[20, 35].min() > 200
