@@ -949,9 +949,9 @@ def iter_subtitle_segments(
                     strong_indices = list(range(len(active_frames)))
                 best_idx = strong_indices[len(strong_indices) // 2]
                 raw_frame, anc_gray, _, anc_ms = active_frames[best_idx]
-                n_strong = len(strong_indices)
-                alt_idx = {strong_indices[n_strong // 4], strong_indices[(3 * n_strong) // 4]} - {best_idx}
-                alt_raw = [active_frames[i][0] for i in sorted(alt_idx)]
+                # One later frame only: a second one gained 1 line in 463 for +45% OCR time (measured, Tap 4)
+                alt_idx = strong_indices[(3 * len(strong_indices)) // 4]
+                alt_raw = [active_frames[alt_idx][0]] if alt_idx != best_idx else []
                 rep_frame = (
                     apply_kmeans_text_filter(raw_frame, config.kmeans_clusters)
                     if config.use_kmeans_filter
