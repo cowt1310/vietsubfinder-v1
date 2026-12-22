@@ -111,7 +111,8 @@ d:\VideoSubFinder\
 - `vi_spelling.py` cân lại chữ còn mơ hồ: xác suất CTC của cả từ cộng độ phổ biến của âm tiết (`vi_syllables.py`, lấy từ `wordfreq`, CC BY-SA 4.0). Chữ nhìn rõ không bao giờ bị đổi.
 - `pipeline._read_in_parallel` đọc nhiều câu cùng lúc (tối đa 8 luồng) trong khi bộ dò vẫn chạy; mỗi phiên ONNX dùng 1 nhân, DBNet trên GPU có khóa.
 - DBNet ở đây dùng ảnh cạnh dài tối đa 1280 (`DETECT_MAX_SIDE`), nhanh hơn mặc định của RapidOCR (phóng cạnh ngắn lên 736).
-- Giới hạn: sub lệch hẳn trái/phải bị luật căn giữa bỏ qua, dùng chế độ mặc định cho video đó.
+- Vị trí chữ (`text_alignment`, ô "Sub nằm lệch trái hoặc phải", CLI `--align any`): mặc định `center` như bản gốc; `any` bỏ luật căn giữa, nhận cả sub lệch nhưng thêm rác.
+- Chữ tối trên nền sáng: đọc thêm ảnh âm bản khi ảnh thường không cho dòng nào chắc chắn.
 - Khi sửa `original_detector.py`, giữ nguyên thứ tự luật và hằng số; đừng "tối ưu" mà không đối chiếu lại.
 
 ### B. Làm Sạch & AI Vision / Text (`cleaner.py`, `ai_cleaner.py`, `vision_cleaner.py`)

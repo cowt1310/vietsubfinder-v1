@@ -52,6 +52,7 @@ def run_cli(args: argparse.Namespace) -> int:
         use_kmeans_filter=args.kmeans,
         prefer_gpu=not args.cpu,
         detector=args.detector,
+        text_alignment=args.align,
     )
 
     engine = SubtitleOCREngine(language=cfg.language, prefer_gpu=cfg.prefer_gpu)
@@ -114,6 +115,12 @@ def main() -> int:
         default="default",
         choices=["default", "original"],
         help="Bộ dò sub: default (bản Python) hoặc original (theo luật bản C++ gốc)",
+    )
+    parser.add_argument(
+        "--align",
+        default="center",
+        choices=["center", "any"],
+        help="Vị trí chữ với --detector original: center (giữa màn hình) hoặc any (cả lệch trái, phải)",
     )
     parser.add_argument("--kmeans", action="store_true", help="Bật lọc nền K-Means trước khi OCR")
     parser.add_argument("--cpu", action="store_true", help="Ép chạy bằng CPU thay vì GPU DirectML")

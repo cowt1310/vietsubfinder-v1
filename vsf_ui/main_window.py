@@ -424,10 +424,20 @@ class MainWindow(QMainWindow):
         self.chk_original_rules.setToolTip(
             "Chỉ nhận chữ đứng yên ít nhất 8 khung hình và nằm giữa màn hình, giống VideoSubFinder gốc.\n"
             "Ít rác hơn và không cắt đôi câu dài, nhưng xét mọi khung hình nên không dùng ô Lấy mẫu (FPS).\n"
-            "Tiếng Việt: tự bỏ dòng chữ Trung và watermark mờ. Sub lệch trái/phải: hãy tắt ô này."
+            "Tiếng Việt: tự bỏ dòng chữ Trung và watermark mờ. Sub lệch trái/phải: tích thêm ô bên dưới."
         )
         self.chk_original_rules.toggled.connect(self.spin_sample_fps.setDisabled)
         checks_grid.addWidget(self.chk_original_rules, 1, 1)
+
+        self.chk_any_alignment = QCheckBox("Sub nằm lệch trái hoặc phải")
+        self.chk_any_alignment.setChecked(False)
+        self.chk_any_alignment.setEnabled(False)
+        self.chk_any_alignment.setToolTip(
+            "Chỉ dùng cùng luật bản gốc: nhận cả chữ không nằm giữa màn hình.\n"
+            "Phim có sub ở giữa thì để trống ô này, vì bật lên sẽ quét lâu hơn và nhiều rác hơn."
+        )
+        self.chk_original_rules.toggled.connect(self.chk_any_alignment.setEnabled)
+        checks_grid.addWidget(self.chk_any_alignment, 2, 1)
         opts_outer.addLayout(checks_grid)
 
         left_layout.addWidget(opts_frame)
@@ -601,6 +611,7 @@ class MainWindow(QMainWindow):
             self.chk_kmeans,
             self.chk_save_imgs,
             self.chk_original_rules,
+            self.chk_any_alignment,
             self.btn_start,
             self.btn_stop,
             self.btn_clean_subs,
@@ -812,6 +823,7 @@ class MainWindow(QMainWindow):
             prefer_gpu=self.chk_use_gpu.isChecked(),
             save_images_dir=save_imgs_dir,
             detector="original" if self.chk_original_rules.isChecked() else "default",
+            text_alignment="any" if self.chk_any_alignment.isChecked() else "center",
         )
 
         self.progress_bar.setValue(0)

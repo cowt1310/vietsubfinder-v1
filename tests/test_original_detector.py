@@ -189,6 +189,21 @@ def test_line_that_leaves_before_the_other_line_ends_the_segment(tmp_path):
     _assert_bounds(segs[1], 40, 60)
 
 
+def test_left_and_right_aligned_cues_need_the_any_alignment(tmp_path):
+    cues = [(20, 45, ["LEFT LINE"], 90), (60, 85, ["RIGHT LINE"], 540), (100, 125, ["MIDDLE"], W // 2)]
+    video = _make_video(tmp_path / "a.avi", 140, cues)
+    assert len(_scan(video)) < 3
+    segs = _scan(video, text_alignment="any")
+    assert len(segs) == 3
+    for seg, (first, last, *_rest) in zip(segs, cues):
+        _assert_bounds(seg, first, last)
+
+
+def test_unknown_alignment_is_refused():
+    with pytest.raises(ValueError):
+        OriginalRules(frame_w=W, frame_h=H, alignment="diagonal")
+
+
 def test_moving_background_without_text_gives_nothing(tmp_path):
     assert _scan(_make_video(tmp_path / "a.avi", 100, [], background="moving")) == []
 

@@ -7,6 +7,7 @@ from vsf_core.stable_reader import (
     DOUBTFUL_CONFIDENCE,
     FAINT_CONFIDENCE,
     LineRead,
+    StableCueReader,
     agreement,
     decide_line,
     is_foreign_line,
@@ -196,3 +197,13 @@ def test_line_without_empty_sides_or_without_any_text_is_not_cut():
     full[10:50, 5:295] = 240
     assert trim_sides(full).shape == full.shape
     assert trim_sides(np.zeros((60, 300, 3), np.uint8)).shape == (60, 300, 3)
+
+
+def test_dark_letters_on_a_light_box_are_read_from_the_negative(monkeypatch):
+    raw = np.full((80, 400, 3), 240, np.uint8)
+    reader = StableCueReader.__new__(StableCueReader)
+    unsure = LineRead("Chúng ta phi ròi", DOUBTFUL_CONFIDENCE, (10, 10, 300, 50))
+    sure = LineRead("Chúng ta phải rời", 0.99, (12, 10, 302, 50))
+    monkeypatch.setattr(reader.__class__, "_read_bright_text", lambda self, *a: [unsure])
+    monkeypatch.setattr(reader.__class__, "_read_images", lambda self, images, *a: [sure] if images[0][0].max() < 20 else [])
+    assert reader.read(raw, raw, 0.45) == ("Chúng ta phải rời", 0.99)

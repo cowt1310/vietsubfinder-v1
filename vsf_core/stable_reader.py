@@ -295,9 +295,9 @@ class StableCueReader:
     def read(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> tuple[str, float]:
         """Text and confidence of a cue; an empty text means that no Vietnamese line was found."""
         lines = self._read_bright_text(raw, darkest, min_confidence)
-        if not lines:
+        if not any(line.confidence > DOUBTFUL_CONFIDENCE for line in lines):
             negative = cv2.bitwise_not(raw)  # dark letters on a light box
-            lines = self._read_images([(negative, 0)], negative, negative, min_confidence)
+            lines = merge_lines(lines + self._read_images([(negative, 0)], negative, negative, min_confidence))
         return join_lines(lines)
 
     def _read_bright_text(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> list[LineRead]:

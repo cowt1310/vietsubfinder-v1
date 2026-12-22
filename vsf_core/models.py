@@ -71,6 +71,7 @@ class ScanConfig:
     prefer_gpu: bool = True
     save_images_dir: str = ""
     detector: str = "default"  # "default" | "original" (rules of the C++ VideoSubFinder)
+    text_alignment: str = "center"  # "center" | "any" (left or right too); detector "original" only
 
 
 @dataclass(slots=True)

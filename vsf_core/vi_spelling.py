@@ -22,6 +22,8 @@ from vsf_core.vi_syllables import LOG_FREQUENCY
 UNKNOWN = -7.0  # log frequency of a syllable that is not in the list; the rarest listed one has -6
 WEIGHT = 0.8  # of the syllable frequency against the picture
 CERTAIN = -0.01  # mean log probability from which a word needs no second look
+# In period films "ngươi" is as common as "người", and the picture alone has to decide between them
+_FREQUENCY = {**LOG_FREQUENCY, "ngươi": LOG_FREQUENCY["người"]}
 _LETTERS = "abcdeghiklmnopqrstuvxy"
 _WORD = re.compile(r"(\W*)(\w+)(\W*)")
 
@@ -112,7 +114,7 @@ class Speller:
             return sum(max(ctc_log_prob(p, ids), -40.0) for p in pieces) / len(pieces)
 
         def frequency(candidate: str) -> float:
-            return WEIGHT * LOG_FREQUENCY.get(candidate.lower(), UNKNOWN)
+            return WEIGHT * _FREQUENCY.get(candidate.lower(), UNKNOWN)
 
         look = seen(core)
         if look > CERTAIN:

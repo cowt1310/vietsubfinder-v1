@@ -65,6 +65,11 @@ class OriginalRules:
     luminance_line_error: float = 0.3
     max_luminance_down: int = 20
     max_luminance_up: int = 40
+    alignment: str = "center"  # or "any": text may stand left or right, and more of the scene passes for text
+
+    def __post_init__(self) -> None:
+        if self.alignment not in ("center", "any"):
+            raise ValueError(f"Unknown text alignment: {self.alignment}")
 
 
 @dataclass(slots=True)
@@ -247,6 +252,9 @@ def _filter_row_runs(
     off2_max = 2 * int(rules.text_centre_offset * rules.frame_w)
     centre2, centre = width - 1, (width - 1) // 2
     nothing: tuple[list[int], list[int]] = ([], [])
+    if rules.alignment == "any":
+        points = sum([edge_count[e + 1] - edge_count[b] for b, e in zip(lb, le)])
+        return (lb, le) if points >= rules.min_points_number else nothing
 
     def drop(i: int) -> None:
         del lb[i], le[i]
@@ -454,6 +462,8 @@ def analyse_image(text: np.ndarray, luma: np.ndarray | None, rules: OriginalRule
     lb, le = _runs(text[k * seg_h : (k + 1) * seg_h].any(axis=0))
     min_len = int(rules.min_text_len * w)
     filled = sum(le) - sum(lb) + len(lb)
+    if rules.alignment == "any":
+        return filled > min_len
     while len(lb) > 1:
         if filled < min_len:
             return False
@@ -929,7 +939,9 @@ def _scan_range(
     moment is complete.
     """
     scale = min(1.0, MAX_WORK_WIDTH / max(1, meta.width), MAX_WORK_HEIGHT / max(1, meta.height))
-    rules = OriginalRules(frame_w=round(meta.width * scale), frame_h=round(meta.height * scale))
+    rules = OriginalRules(
+        frame_w=round(meta.width * scale), frame_h=round(meta.height * scale), alignment=config.text_alignment
+    )
     length = rules.sub_frame_length
     scan_start = max(0, config.start_ms)
     scan_end = meta.duration_ms if config.end_ms <= 0 else min(meta.duration_ms or config.end_ms, config.end_ms)

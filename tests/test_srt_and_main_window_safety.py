@@ -155,5 +155,11 @@ def test_original_rules_checkbox_selects_detector(tmp_path: Path, monkeypatch: p
         win.on_start_scan()
         assert [c.detector for c in configs] == ["default", "original"]
         assert not win.spin_sample_fps.isEnabled()
+
+        win.chk_any_alignment.setChecked(True)
+        win.on_start_scan()
+        assert [c.text_alignment for c in configs] == ["center", "center", "any"]
+        win.chk_original_rules.setChecked(False)
+        assert not win.chk_any_alignment.isEnabled()
     finally:
         win.close()
