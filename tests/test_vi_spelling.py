@@ -118,3 +118,14 @@ def test_context_probabilities_prefer_real_word_pairs_and_fall_back_to_the_sylla
     assert log_prob("cô", "khộng") < log_prob("cô", "không") - 8
     following = sum(np.exp(log_prob("cô", s)) for s in LOG_FREQUENCY)
     assert 0.5 < following <= 1.1
+
+
+def test_dictionary_words_count_even_where_wikipedia_has_no_example():
+    """Wikipedia seldom talks like people do: "chó má", "tính sổ", "cưỡi hổ"."""
+    assert log_prob("chó", "má") > log_prob("chó", "mà")
+    assert log_prob("tính", "sổ") > log_prob("tính", "số")
+    assert log_prob("cưỡi", "hổ") > log_prob("cưỡi", "hồ")
+
+
+def test_more_usual_word_does_not_overrule_a_clear_picture(speller):
+    assert speller.respell("ông đâu", [("ông đâu", _seen("ông đâu", {5: ("ầ", 0.03)}))]) == "ông đâu"

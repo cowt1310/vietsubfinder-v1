@@ -39,6 +39,7 @@ FAINT_CONFIDENCE = 0.46  # readable, but dim like a watermark
 Box = tuple[int, int, int, int]  # x1, y1, x2, y2
 _QUIET = {"Global.log_level": "error", "Global.use_cls": False}
 _STRAY_MARKS = "/\\|\"[]{}<>_*=~^`"
+_WIDE_MARKS = str.maketrans("，。：；！？", ",.:;!?")
 
 
 @dataclass(slots=True)
@@ -69,6 +70,37 @@ def keep_bright(bgr: np.ndarray) -> np.ndarray:
     return np.rint(bgr * ramp[value][:, :, None]).astype(np.uint8)
 
 
+def clean_line(picture: np.ndarray, box: Box) -> np.ndarray:
+    """
+    The letters in `box` on black.
+
+    What reaches the edge of the box is background, except a dot or accent that lies free in the
+    picture and is only touched by the edge ("bị" would become "bi").
+    """
+    x1, y1, x2, y2 = box
+    height = y2 - y1
+    line = keep_bright(remove_border_background(picture[y1:y2, x1:x2]))
+    brightest = float(np.percentile(line.max(axis=2), 99))
+    if brightest == 0:
+        return line
+    above, below = max(0, y1 - int(0.3 * height)), min(picture.shape[0], y2 + int(0.3 * height))
+    around = keep_bright(picture[above:below, x1:x2])
+    value = around.max(axis=2)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((value > 0.6 * brightest).astype(np.uint8), connectivity=4)
+    top, bottom = y1 - above, y2 - above
+    share_inside = np.bincount(labels[top:bottom].ravel(), minlength=count) / stats[:, cv2.CC_STAT_AREA]
+    for i in range(1, count):
+        x, y, w, h, area = stats[i]
+        cut = (y <= top or y + h >= bottom) and share_inside[i] >= 0.3
+        free = x > 0 and y > 0 and x + w < x2 - x1 and y + h < below - above
+        if cut and free and max(w, h) <= 0.3 * height and area >= 0.5 * w * h:
+            dot = labels == i
+            if value[dot].max() >= 0.85 * brightest:
+                near = cv2.dilate(dot.astype(np.uint8), np.ones((5, 5), np.uint8))[top:bottom] > 0
+                line[near] = np.maximum(line[near], around[top:bottom][near])
+    return line
+
+
 def trim_sides(line: np.ndarray) -> np.ndarray:
     """Cut off the empty ends of a cleaned line: AsterNet garbles a short text in a wide empty strip."""
     value = line.max(axis=2)
@@ -85,11 +117,13 @@ def _variations(line: np.ndarray) -> list[np.ndarray]:
     height, width = line.shape[:2]
     pad = max(1, height // 12)
 
-    def framed(top: int, bottom: int) -> np.ndarray:
-        return cv2.copyMakeBorder(line, top, bottom, 0, 0, cv2.BORDER_CONSTANT)
+    def narrow(share: float) -> np.ndarray:
+        return cv2.resize(line, (max(8, int(share * width)), height), interpolation=cv2.INTER_AREA)
 
-    narrow = cv2.resize(line, (max(8, int(0.94 * width)), height), interpolation=cv2.INTER_AREA)
-    return [line, framed(pad, 0), framed(0, pad), narrow, framed(pad, pad)]
+    def framed(image: np.ndarray, top: int, bottom: int) -> np.ndarray:
+        return cv2.copyMakeBorder(image, top, bottom, 0, 0, cv2.BORDER_CONSTANT)
+
+    return [framed(line, pad, 0), framed(line, 0, pad), narrow(0.94), narrow(0.88), framed(narrow(0.88), pad, pad)]
 
 
 def _is_cjk(ch: str) -> bool:
@@ -119,9 +153,13 @@ def is_foreign_line(cross: LineRead) -> bool:
 
 def reconcile(text: str, cross: str) -> str:
     """Correct what AsterNet is known to get wrong, using the second reading of the same line."""
+    cross = cross.translate(_WIDE_MARKS)
     for mark in _STRAY_MARKS:
         if mark not in cross:
             text = text.replace(mark, "")
+    for mark in ",.:;":  # both see the real ones; a speck between two words is not one
+        if mark not in cross:
+            text = text.replace(mark, " ")
     text = " ".join(text.split())
 
     # AsterNet writes the common "người" for "ngươi". The other recognizer has no "ờ" at all: it
@@ -339,7 +377,7 @@ class StableCueReader:
         """The Vietnamese line in this box, if any, and whether its content is certain."""
         x1, y1, x2, y2 = box
         strip = darkest[y1:y2, x1:x2]
-        clean = keep_bright(remove_border_background(strip))
+        clean = clean_line(darkest, box)
         value = clean.max(axis=2)  # brightness of the strongest colour: red and blue text count as bright
         faint = float(np.percentile(value, 99)) < FAINT
         cross = self._cross_read(clean)

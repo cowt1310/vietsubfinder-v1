@@ -9,6 +9,7 @@ from vsf_core.stable_reader import (
     LineRead,
     StableCueReader,
     agreement,
+    clean_line,
     decide_line,
     is_foreign_line,
     is_overlay,
@@ -19,6 +20,7 @@ from vsf_core.stable_reader import (
     remove_border_background,
     trim_sides,
 )
+from vsf_core.vi_recognizer import prepare_hardsub_line_rgb
 
 
 def test_chinese_line_is_left_out_even_with_a_latin_watermark_behind_it():
@@ -228,3 +230,42 @@ def test_unreadable_piece_of_the_watermark_is_no_line_for_review(monkeypatch):
     assert read_row("Website duv nh") == (None, True)
     # Other words at the same place: the user decides
     assert read_row("Đi thôi nào")[0] == LineRead("Đi thôi nào", DOUBTFUL_CONFIDENCE, (400, 100, 800, 160))
+
+
+def _line_with_rim(letter: int, rim: int) -> np.ndarray:
+    line = np.zeros((80, 300, 3), np.uint8)
+    for x in range(20, 280, 40):
+        cv2.rectangle(line, (x, 20), (x + 14, 60), (rim,) * 3, -1)
+        cv2.rectangle(line, (x + 4, 24), (x + 10, 56), (letter,) * 3, -1)
+    return line
+
+
+def test_grey_rim_around_bright_letters_does_not_become_ink():
+    """Soft edges and glow around the letters close the gaps of small accents."""
+    prepared = prepare_hardsub_line_rgb(_line_with_rim(255, 160))
+    assert prepared[40, 8 + 27].max() <= 20  # the letter
+    assert prepared[40, 8 + 21].min() >= 240  # its rim
+
+
+def test_dim_letters_still_become_ink():
+    prepared = prepare_hardsub_line_rgb(_line_with_rim(140, 0))
+    assert prepared[40, 8 + 27].max() <= int(prepared[40, 8 + 38].min()) - 80
+
+
+def test_mark_inside_the_line_that_only_one_recognizer_sees_is_a_speck():
+    assert reconcile("sẽ không,tan rã", "sě khng-tan rã") == "sẽ không tan rã"
+    assert reconcile("loạn:thế Xuân, Thu", "loạn thế Xuân Thu") == "loạn thế Xuân Thu"
+    assert reconcile("Được, đi thôi.", "Đuợc, đi thôi.") == "Được, đi thôi."
+    assert reconcile("Được, đi thôi", "Đuợc，đi thôi") == "Được, đi thôi"  # the wide comma of Chinese fonts
+
+
+def test_dot_that_touches_the_edge_of_the_box_belongs_to_its_letter():
+    picture = np.zeros((120, 200, 3), np.uint8)
+    cv2.rectangle(picture, (60, 40), (70, 70), (255,) * 3, -1)  # a letter
+    cv2.rectangle(picture, (62, 76), (68, 82), (255,) * 3, -1)  # the dot below it, cut by the box
+    picture[84:, 150:] = 255  # bright background that reaches into the box
+    picture[70:84, 170:] = 255
+    line = clean_line(picture, (20, 30, 180, 80))
+    assert line.shape == (50, 160, 3)
+    assert line[48, 45].min() > 200
+    assert line[45, 155].max() == 0

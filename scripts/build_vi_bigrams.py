@@ -4,7 +4,10 @@ Builds vsf_core/vi_bigrams.npz: how often one Vietnamese syllable follows anothe
 Source: Vietnamese part of Wiki40B (Wikipedia, CC BY-SA 3.0), the training files of
 https://storage.googleapis.com/tfds-data/datasets/wiki40b/vi/1.3.0/ ; only pair counts are kept.
 
-    python scripts/build_vi_bigrams.py wiki40b-train.tfrecord-0000?-of-00004
+The words of several syllables come from the word list of pyvi (MIT License, Copyright (c) 2016
+Viet-Trung Tran), the file pyvi/models/words.txt of https://pypi.org/project/pyvi/ .
+
+    python scripts/build_vi_bigrams.py words.txt wiki40b-train.tfrecord-0000?-of-00004
 """
 
 from __future__ import annotations
@@ -50,7 +53,16 @@ def count_pairs(path: str) -> Counter:
     return pairs
 
 
-def main(paths: list[str]) -> None:
+def pairs_in_words(path: str) -> list[tuple[str, str]]:
+    """Neighbouring syllables of every word in the list."""
+    pairs = set()
+    for line in unicodedata.normalize("NFC", Path(path).read_text(encoding="utf-8")).lower().splitlines():
+        syllables = line.split()
+        pairs.update(p for p in zip(syllables, syllables[1:]) if p[0] in LOG_FREQUENCY and p[1] in LOG_FREQUENCY)
+    return sorted(pairs)
+
+
+def main(word_list: str, paths: list[str]) -> None:
     pairs: Counter = Counter()
     with ProcessPoolExecutor() as pool:
         for part in pool.map(count_pairs, paths):
@@ -69,9 +81,10 @@ def main(paths: list[str]) -> None:
         starts=np.searchsorted(first, np.arange(len(syllables) + 1)).astype(np.int32),
         second=second.astype(np.uint16),
         level=np.round(np.log2(counts) * OUTPUT_STEPS).astype(np.uint8),
+        words=np.array([(index[a], index[b]) for a, b in pairs_in_words(word_list)], np.uint16),
     )
     print(f"{len(kept)} pairs, {TABLE_PATH.stat().st_size / 1e6:.2f} MB")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    main(sys.argv[1], sys.argv[2:])

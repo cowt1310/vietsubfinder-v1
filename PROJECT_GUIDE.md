@@ -43,7 +43,7 @@ d:\VideoSubFinder\
 ├── vsf_core/                           # Tầng xử lý lõi (không phụ thuộc PySide6)
 │   ├── models.py                       # Dataclass: ROIBox, ScanConfig, CandidateSegment, SubtitleEntry
 │   ├── detector.py                     # Dò phân đoạn chữ + Ring Buffer + AnchorMask tinh chỉnh biên + K-Means
-│   ├── original_detector.py            # Chế độ dò theo luật bản C++ gốc (ScanConfig.detector="original", mặc định TẮT)
+│   ├── original_detector.py            # Chế độ dò theo luật bản C++ gốc (ScanConfig.detector="original", UI bật sẵn khi chọn tiếng Việt; ScanConfig và CLI mặc định "default")
 │   ├── stable_reader.py                # Đọc câu tiếng Việt cho chế độ trên: xóa nền động, đối chiếu 2 bộ đọc
 │   ├── static_overlay.py / subtitle_layout.py  # Học watermark cố định và chỗ đứng của sub trong từng phim
 │   ├── vi_spelling.py / vi_context.py  # Chọn dấu cho chữ còn mơ hồ theo ảnh và từ đứng cạnh (vi_syllables.py, vi_bigrams.npz)
@@ -111,8 +111,10 @@ d:\VideoSubFinder\
 - Mỗi dòng được đọc bằng AsterNet và bộ đọc đa ngôn ngữ PP-OCRv6. Hai bên khớp thì chắc chắn; dòng Trung/Nhật/Hàn và watermark mờ (`FAINT`) bị bỏ; chỉ một bên đọc được thì giữ với độ tự tin 0.5 để soát tay.
 - Watermark đứng yên suốt phim: `static_overlay.py` cộng 60 thời điểm để đọc ra chữ của nó, `is_overlay` bỏ đúng dòng đó. `keep_bright` làm tối phần mờ hơn sub để watermark nằm cùng hàng không lẫn vào.
 - AsterNet đọc mỗi dòng 5 lần ở vị trí/độ rộng hơi khác (`_variations`) rồi bỏ phiếu. Đừng dừng sớm khi 2 lần đầu giống nhau: đã thử, mất khoảng 10 câu đúng dấu mỗi 300 câu.
-- `vi_spelling.py` cân lại chữ còn mơ hồ: xác suất CTC của cả từ cộng khả năng âm tiết đó đứng sau âm tiết trước (`vi_context.py`), chọn cả chuỗi hợp lý nhất của dòng (Viterbi). Tên riêng (viết hoa giữa câu) chỉ dùng độ phổ biến với trọng số thấp. Chữ nhìn rõ (`CERTAIN`) không bao giờ bị đổi. Chữ dính nhau ("vịnày") được tách khi từ đó không tồn tại, bộ đọc có thấy khe hở (`GAP`) và mọi phần đều là âm tiết có thật.
-- Số liệu ngôn ngữ: `vi_syllables.py` (tần suất âm tiết từ `wordfreq`, CC BY-SA 4.0) và `vi_bigrams.npz` (568 nghìn cặp âm tiết đếm từ Wikipedia tiếng Việt/Wiki40B, CC BY-SA 3.0; tạo lại bằng `scripts/build_vi_bigrams.py`).
+- **Ảnh đưa vào bộ đọc quyết định dấu đúng hay sai.** `prepare_hardsub_line_rgb` coi mọi điểm tối hơn 70% độ sáng của chữ là giấy trắng: quầng xám quanh nét chữ từng làm khe hở của dấu bị lấp (đo một lần đọc trên 3 phim: từ 788 lên 816 câu đúng trong 884). `clean_line` trả lại dấu nặng hoặc dấu phụ bị mép khung chạm vào ("bị" từng thành "bi"). Nới khung cắt hoặc căn khung theo nét chữ đều đã thử và làm kết quả kém đi.
+- `reconcile` bỏ dấu `, . : ;` ở giữa câu nếu bộ đọc thứ hai không thấy.
+- `vi_spelling.py` cân lại chữ còn mơ hồ: xác suất CTC của cả từ cộng khả năng âm tiết đó đứng sau âm tiết trước (`vi_context.py`), chọn cả chuỗi hợp lý nhất của dòng (Viterbi). Tên riêng (viết hoa giữa câu) chỉ dùng độ phổ biến với trọng số thấp. Trọng số ngôn ngữ (`WEIGHT` 0.45, `NAME_WEIGHT` 0.1) được chọn chung trên 3 phim; để 0.7 thì từ phổ biến đè lên chữ đã đọc đúng ("rồi kìa" thành "rồi kia"). Chữ nhìn rõ (`CERTAIN`) không bao giờ bị đổi. Chữ dính nhau ("vịnày") được tách khi từ đó không tồn tại, bộ đọc có thấy khe hở (`GAP`) và mọi phần đều là âm tiết có thật.
+- Số liệu ngôn ngữ: `vi_syllables.py` (tần suất âm tiết từ `wordfreq`, CC BY-SA 4.0) và `vi_bigrams.npz` (568 nghìn cặp âm tiết đếm từ Wikipedia tiếng Việt/Wiki40B, CC BY-SA 3.0, thêm danh sách từ ghép của `pyvi`, giấy phép MIT, vì Wikipedia hiếm có lời thoại như "chó má", "tính sổ"; tạo lại bằng `scripts/build_vi_bigrams.py`).
 - `cleaner._VI_SYLLABLE_RE` phải có đủ vần: từng thiếu "ưu" và "uyu" nên "Cứu", "Lưu", "Hữu" bị coi là rác.
 - `subtitle_layout.py` học dần chỗ đứng của sub (chiều cao, hàng, trục giữa) từ các dòng chắc chắn; dòng chỉ có 1-2 chữ cái mà nằm chỗ khác thì bỏ. Dòng từ 3 chữ cái trở lên không bao giờ bị bỏ vì vị trí.
 - `pipeline._read_in_parallel` đọc nhiều câu cùng lúc (tối đa 8 luồng) trong khi bộ dò vẫn chạy; mỗi phiên ONNX dùng 1 nhân, DBNet trên GPU có khóa.

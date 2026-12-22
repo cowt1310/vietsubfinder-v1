@@ -83,8 +83,10 @@ def prepare_hardsub_line_rgb(bgr_line: np.ndarray) -> np.ndarray:
         rgb = cv2.cvtColor(bgr_line, cv2.COLOR_BGR2RGB)
         return cv2.copyMakeBorder(rgb, 0, 0, 8, 8, cv2.BORDER_CONSTANT, value=(255, 255, 255))
 
-    p_high = max(180.0, float(np.percentile(gray, 98)))
-    p_low = max(105.0, min(155.0, 0.48 * p_high))
+    # Soft edges and glow around bright letters are paper too, otherwise they close the gaps of small accents
+    p98 = float(np.percentile(gray, 98))
+    p_high = max(180.0, p98)
+    p_low = 0.7 * p98 if p98 >= 180.0 else 105.0
     norm_ink = np.clip((gray.astype(np.float32) - p_low) / max(20.0, p_high - p_low), 0.0, 1.0)
     clean_gray = ((1.0 - norm_ink) * 245.0 + 10.0).astype(np.uint8)
     padded = cv2.copyMakeBorder(clean_gray, 0, 0, 8, 8, cv2.BORDER_CONSTANT, value=252)

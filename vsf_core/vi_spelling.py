@@ -22,8 +22,8 @@ import numpy as np
 from vsf_core.vi_context import START, log_frequency, log_prob
 from vsf_core.vi_syllables import LOG_FREQUENCY
 
-WEIGHT = 0.7  # of the language against the picture
-NAME_WEIGHT = 0.35  # the same for names, which seldom are the most usual word
+WEIGHT = 0.45  # of the language against the picture
+NAME_WEIGHT = 0.1  # the same for names, which seldom are the most usual word
 CERTAIN = -0.01  # mean log probability from which a word needs no second look
 GAP = 0.003  # probability of a space from which two letters may belong to different words
 HOPELESS = 12.0  # a spelling this much less likely in the picture is not considered

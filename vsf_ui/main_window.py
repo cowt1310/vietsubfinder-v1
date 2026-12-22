@@ -420,8 +420,8 @@ class MainWindow(QMainWindow):
         checks_grid.addWidget(self.chk_save_imgs, 1, 0)
 
         self.chk_original_rules = QCheckBox("Dò sub theo luật bản gốc (C++)")
-        self.chk_original_rules.setChecked(False)
         self.chk_original_rules.setToolTip(
+            "Nên bật cho phim sub tiếng Việt: ít sót, ít rác và nhanh hơn cách dò cũ. Bỏ tích để dùng cách dò cũ.\n"
             "Chỉ nhận chữ đứng yên ít nhất 8 khung hình và nằm giữa màn hình, giống VideoSubFinder gốc.\n"
             "Ít rác hơn và không cắt đôi câu dài, nhưng xét mọi khung hình nên không dùng ô Lấy mẫu (FPS).\n"
             "Tiếng Việt: tự bỏ dòng chữ Trung và watermark mờ. Sub lệch trái/phải: tích thêm ô bên dưới."
@@ -438,6 +438,11 @@ class MainWindow(QMainWindow):
         )
         self.chk_original_rules.toggled.connect(self.chk_any_alignment.setEnabled)
         checks_grid.addWidget(self.chk_any_alignment, 2, 1)
+        # Measured on Vietnamese films only, so other languages start with the old detector
+        self.combo_lang.currentIndexChanged.connect(
+            lambda _: self.chk_original_rules.setChecked(self.combo_lang.currentData() == "vi")
+        )
+        self.chk_original_rules.setChecked(self.combo_lang.currentData() == "vi")
         opts_outer.addLayout(checks_grid)
 
         left_layout.addWidget(opts_frame)
