@@ -9,7 +9,7 @@ import numpy as np
 import onnxruntime as ort
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
-from vsf_core.stable_reader import StableCueReader
+from vsf_core.stable_reader import LineRead, StableCueReader
 from vsf_core.vi_recognizer import VietnameseLineRecognizer
 
 
@@ -240,12 +240,12 @@ class SubtitleOCREngine:
 
         return "", 0.0
 
-    def recognize_cue(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float = 0.45) -> tuple[str, float]:
+    def read_cue(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float = 0.45) -> list[LineRead]:
         """Vietnamese only: read a cue from what stayed the same on screen; see stable_reader.py. Thread-safe."""
         return self._stable_reader().read(raw, darkest, min_confidence)
 
     def learn_overlays(self, image: np.ndarray | None) -> None:
-        """Set the permanent watermark that recognize_cue leaves out (None: there is none to learn)."""
+        """Set the permanent watermark that read_cue leaves out (None: there is none to learn)."""
         if image is not None:
             self._stable_reader().learn_overlays(image)
 

@@ -27,7 +27,7 @@ from rapidocr import RapidOCR
 
 from vsf_core.cleaner import _VI_SYLLABLE_RE
 from vsf_core.vi_recognizer import VietnameseLineRecognizer
-from vsf_core.vi_spelling import Speller
+from vsf_core.vi_spelling import Speller, unknown_words
 
 DETECT_MAX_SIDE = 1280
 AGREE = 0.6  # share of equal letters from which two readings are the same line
@@ -96,14 +96,15 @@ def _is_cjk(ch: str) -> bool:
     return "\u3040" <= ch <= "\u30ff" or "\u3400" <= ch <= "\u9fff" or "\uac00" <= ch <= "\ud7af"
 
 
-def _letters(text: str) -> str:
+def letters_of(text: str) -> str:
+    """Letters and digits only, small and without accents."""
     plain = unicodedata.normalize("NFD", text.lower().replace("đ", "d"))
     return "".join(c for c in plain if c.isalnum())
 
 
 def agreement(a: str, b: str) -> float:
     """0..1: how far two readings consist of the same letters, accents aside."""
-    a, b = _letters(a), _letters(b)
+    a, b = letters_of(a), letters_of(b)
     return SequenceMatcher(None, a, b, autojunk=False).ratio() if a and b else 0.0
 
 
@@ -113,7 +114,7 @@ def is_foreign_line(cross: LineRead) -> bool:
     if cjk == 0 or cross.confidence < 0.6:
         return False
     # A faint watermark behind the line may add Latin letters, never whole CJK words
-    return cjk >= 2 or cjk >= 0.5 * len(_letters(cross.text))
+    return cjk >= 2 or cjk >= 0.5 * len(letters_of(cross.text))
 
 
 def reconcile(text: str, cross: str) -> str:
@@ -138,7 +139,7 @@ def reconcile(text: str, cross: str) -> str:
 
 def vote(readings: list[LineRead], cross: str) -> LineRead:
     """Word by word the spelling most readings agree on, among readings that fit the second recognizer."""
-    best = max(readings, key=lambda r: (round(agreement(r.text, cross), 1), r.confidence))
+    best = max(readings, key=lambda r: (round(agreement(r.text, cross), 1), -unknown_words(r.text), r.confidence))
     words = best.text.split()
     peers = [
         r for r in readings if len(r.text.split()) == len(words) and (r is best or agreement(r.text, best.text) >= 0.8)
@@ -172,17 +173,17 @@ def decide_line(
         text = reconcile(text, cross.text)
         confidence = FAINT_CONFIDENCE if faint else max(best.confidence, cross.confidence)
         # One or two letters are easily seen in a picture ("Ừ" is a real line too): let the user judge
-        if len(_letters(text)) <= 2 and min(best.confidence, cross.confidence) < 0.8:
-            plausible = _VI_SYLLABLE_RE.match(_letters(text)) is not None
+        if len(letters_of(text)) <= 2 and min(best.confidence, cross.confidence) < 0.8:
+            plausible = _VI_SYLLABLE_RE.match(letters_of(text)) is not None
             return LineRead(text, DOUBTFUL_CONFIDENCE) if plausible and not faint else None
-        return LineRead(text, confidence) if _letters(text) else None
+        return LineRead(text, confidence) if letters_of(text) else None
     if faint or any(map(_is_cjk, cross.text)):
         return None
     # Only one of them can read it: keep a sentence the user can still judge, drop random marks
     sure = max(readings, key=lambda r: r.confidence)
-    if sure.confidence >= max(0.9, min_confidence) and len(_letters(sure.text)) >= 3:
+    if sure.confidence >= max(0.9, min_confidence) and len(letters_of(sure.text)) >= 3:
         return LineRead(sure.text, DOUBTFUL_CONFIDENCE)
-    if cross.confidence >= max(0.85, min_confidence) and len(_letters(cross.text)) >= 5:
+    if cross.confidence >= max(0.85, min_confidence) and len(letters_of(cross.text)) >= 5:
         return LineRead(cross.text, DOUBTFUL_CONFIDENCE)
     return None
 
@@ -203,7 +204,7 @@ def merge_lines(lines: list[LineRead]) -> list[LineRead]:
     # Sure readings first, and among them the most complete one
     for line in sorted(
         lines,
-        key=lambda r: (r.confidence >= 0.97, r.confidence >= 0.9, len(_letters(r.text)), r.confidence),
+        key=lambda r: (r.confidence >= 0.97, r.confidence >= 0.9, len(letters_of(r.text)), r.confidence),
         reverse=True,
     ):
         x1, y1, x2, y2 = line.box
@@ -216,10 +217,10 @@ def merge_lines(lines: list[LineRead]) -> list[LineRead]:
             k
             for k in kept
             if k.confidence > DOUBTFUL_CONFIDENCE
-            or (k.confidence > FAINT_CONFIDENCE and len(_letters(k.text)) >= 5)
+            or (k.confidence > FAINT_CONFIDENCE and len(letters_of(k.text)) >= 5)
         ]
         # Nobody puts one or two letters on a row of their own next to a real line
-        real = [k for k in kept if len(_letters(k.text)) > 2]
+        real = [k for k in kept if len(letters_of(k.text)) > 2]
         kept = [
             k for k in kept if not real or any(_shared(k.box[1], k.box[3], r.box[1], r.box[3]) > 0.5 for r in real)
         ]
@@ -245,9 +246,9 @@ def _inside(a: Box, b: Box) -> bool:
     return a[0] >= b[0] - slack and a[1] >= b[1] - slack and a[2] <= b[2] + slack and a[3] <= b[3] + slack
 
 
-def is_overlay(cross: LineRead, box: Box, faint: bool, overlays: list[LineRead]) -> bool:
+def is_overlay(line: LineRead, box: Box, faint: bool, overlays: list[LineRead]) -> bool:
     """The row shows (a piece of) a watermark that stays on screen during the whole video."""
-    letters = _letters(cross.text)
+    letters = letters_of(line.text)
     for overlay in overlays:
         if _shared(box[1], box[3], overlay.box[1], overlay.box[3]) < 0.5:
             continue
@@ -255,10 +256,10 @@ def is_overlay(cross: LineRead, box: Box, faint: bool, overlays: list[LineRead])
         if not faint:
             # A subtitle may use the same words on the same row: only the overlay itself has its exact extent
             same_place = max(abs(box[0] - overlay.box[0]), abs(box[2] - overlay.box[2])) <= height
-            if same_place and agreement(cross.text, overlay.text) >= 0.75:
+            if same_place and agreement(line.text, overlay.text) >= 0.75:
                 return True
         elif _shared(box[0], box[2], overlay.box[0], overlay.box[2]) >= 0.5:
-            blocks = SequenceMatcher(None, letters, _letters(overlay.text), autojunk=False).get_matching_blocks()
+            blocks = SequenceMatcher(None, letters, letters_of(overlay.text), autojunk=False).get_matching_blocks()
             if sum(b.size for b in blocks if b.size >= 2) >= 0.4 * len(letters):
                 return True
     return False
@@ -289,16 +290,16 @@ class StableCueReader:
         self._overlays = []
         for box in self._find_rows(image, 0, image.shape):
             cross = self._cross_read(image[box[1] : box[3], box[0] : box[2]])
-            if cross.confidence >= 0.7 and len(_letters(cross.text)) >= 4:
+            if cross.confidence >= 0.7 and len(letters_of(cross.text)) >= 4:
                 self._overlays.append(LineRead(cross.text, cross.confidence, box))
 
-    def read(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> tuple[str, float]:
-        """Text and confidence of a cue; an empty text means that no Vietnamese line was found."""
+    def read(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> list[LineRead]:
+        """The Vietnamese lines of a cue, top to bottom; none means that it is no subtitle."""
         lines = self._read_bright_text(raw, darkest, min_confidence)
         if not any(line.confidence > DOUBTFUL_CONFIDENCE for line in lines):
             negative = cv2.bitwise_not(raw)  # dark letters on a light box
             lines = merge_lines(lines + self._read_images([(negative, 0)], negative, negative, min_confidence))
-        return join_lines(lines)
+        return lines
 
     def _read_bright_text(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> list[LineRead]:
         # The detector can miss the first word in one image and find it in the other
@@ -354,6 +355,8 @@ class StableCueReader:
         line = decide_line(readings, cross, min_confidence, faint, self._respell)
         if line is None:
             return None, False
+        if line.confidence <= DOUBTFUL_CONFIDENCE and is_overlay(line, box, True, self._overlays):
+            return None, True  # the other recognizer could not read this piece of the watermark
         return LineRead(line.text, line.confidence, box), line.confidence >= 0.97
 
     def _vietnamese_read(self, image: np.ndarray) -> LineRead:

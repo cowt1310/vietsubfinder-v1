@@ -18,6 +18,7 @@ Write-Host "[1/2] Đang đóng gói VideoSubFinderModern.exe (loại bỏ các m
     --name "VideoSubFinderModern" `
     --icon "assets/videosubfinder.ico" `
     --add-data "assets;assets" `
+    --add-data "vsf_core/vi_bigrams.npz;vsf_core" `
     --collect-all "rapidocr" `
     --collect-all "onnxruntime" `
     --exclude-module "PySide6.QtWebEngineCore" `

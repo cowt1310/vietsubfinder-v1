@@ -20,7 +20,9 @@ from vsf_core.detector import apply_kmeans_text_filter, iter_subtitle_segments
 from vsf_core.models import CandidateSegment, ScanConfig, SubtitleEntry, ms_to_srt_timestamp
 from vsf_core.ocr_engine import SubtitleOCREngine
 from vsf_core.original_detector import iter_original_segments
+from vsf_core.stable_reader import LineRead, join_lines
 from vsf_core.static_overlay import static_overlay_image
+from vsf_core.subtitle_layout import SubtitleLayout
 from vsf_core.vision_cleaner import encode_crop_jpeg
 
 
@@ -230,11 +232,12 @@ def _read_in_parallel(
     """
     workers = max(1, min(8, (os.cpu_count() or 2) - 1))
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vsf-read")
-    waiting: deque[tuple[CandidateSegment, Future[tuple[str, float]]]] = deque()
+    waiting: deque[tuple[CandidateSegment, Future[list[LineRead]]]] = deque()
+    layout = SubtitleLayout()
 
     def oldest() -> tuple[CandidateSegment, tuple[str, float]]:
         seg, job = waiting.popleft()
-        return seg, job.result()
+        return seg, join_lines(layout.select(job.result()))
 
     overlay = pool.submit(static_overlay_image, video_path, config)
     learned = False
@@ -243,7 +246,7 @@ def _read_in_parallel(
             if not learned:
                 engine.learn_overlays(overlay.result())
                 learned = True
-            job = pool.submit(engine.recognize_cue, seg.raw_crop_bgr, seg.darkest_crop_bgr, config.min_ocr_confidence)
+            job = pool.submit(engine.read_cue, seg.raw_crop_bgr, seg.darkest_crop_bgr, config.min_ocr_confidence)
             waiting.append((seg, job))
             while waiting and (waiting[0][1].done() or len(waiting) > 2 * workers):
                 yield oldest()

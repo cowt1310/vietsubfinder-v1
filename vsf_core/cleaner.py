@@ -66,8 +66,8 @@ _WORD_STRIP_PUNCT = "\"'“”‘’.,?!:;()[]{}…—–-/"
 
 # Exact Vietnamese syllable phonology on accent-stripped lowercase ASCII
 _VI_NUCLEI = (
-    "ieu|oai|oay|oeo|uai|uao|uay|uoi|uya|uye|uou|yeu|"
-    "ai|ao|au|ay|eo|eu|ia|ie|iu|oa|oe|oi|oo|ua|ue|ui|uo|uy|ya|ye|"
+    "ieu|oai|oay|oeo|uai|uao|uay|uoi|uou|uya|uye|uyu|yeu|"
+    "ai|ao|au|ay|eo|eu|ia|ie|iu|oa|oe|oi|oo|ua|ue|ui|uo|uu|uy|ya|ye|"
     "a|e|i|o|u|y"
 )
 _VI_SYLLABLE_RE = re.compile(

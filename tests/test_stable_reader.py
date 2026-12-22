@@ -88,6 +88,11 @@ def test_spelling_seen_by_most_readings_wins():
     assert decide_line(readings, LineRead("Vn sư huynh", 0.97), 0.45).text == "Vạn sư huynh"
 
 
+def test_reading_with_words_that_exist_wins_over_a_surer_one():
+    readings = [LineRead("Ngày maiả đòi", 0.998), LineRead("Ngày mai ả đòi", 0.97), LineRead("Ngày mai ả đòi", 0.98)]
+    assert decide_line(readings, LineRead("Ngày mai  đòi", 0.99), 0.45).text == "Ngày mai ả đòi"
+
+
 def test_one_letter_read_with_little_confidence_is_marked_for_review():
     assert decide_line([LineRead("Ừ", 0.46)], LineRead("ù", 0.7), 0.45) == LineRead("Ừ", DOUBTFUL_CONFIDENCE)
     assert decide_line([LineRead("m", 0.51)], LineRead("m", 0.6), 0.45, faint=True) is None
@@ -206,4 +211,20 @@ def test_dark_letters_on_a_light_box_are_read_from_the_negative(monkeypatch):
     sure = LineRead("Chúng ta phải rời", 0.99, (12, 10, 302, 50))
     monkeypatch.setattr(reader.__class__, "_read_bright_text", lambda self, *a: [unsure])
     monkeypatch.setattr(reader.__class__, "_read_images", lambda self, images, *a: [sure] if images[0][0].max() < 20 else [])
-    assert reader.read(raw, raw, 0.45) == ("Chúng ta phải rời", 0.99)
+    assert reader.read(raw, raw, 0.45) == [sure]
+
+
+def test_unreadable_piece_of_the_watermark_is_no_line_for_review(monkeypatch):
+    picture = np.zeros((200, 1500, 3), np.uint8)
+    cv2.putText(picture, "Website", (430, 145), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (250, 250, 250), 4)
+
+    def read_row(vietnamese: str):
+        reader = StableCueReader.__new__(StableCueReader)
+        reader._overlays = WATERMARK
+        monkeypatch.setattr(reader, "_cross_read", lambda strip: LineRead("", 0.0))
+        monkeypatch.setattr(reader, "_vietnamese_read", lambda image: LineRead(vietnamese, 0.95))
+        return reader._read_row((400, 100, 800, 160), picture, picture, 0.45)
+
+    assert read_row("Website duv nh") == (None, True)
+    # Other words at the same place: the user decides
+    assert read_row("Đi thôi nào")[0] == LineRead("Đi thôi nào", DOUBTFUL_CONFIDENCE, (400, 100, 800, 160))

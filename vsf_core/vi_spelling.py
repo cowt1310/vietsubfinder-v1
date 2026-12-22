@@ -2,30 +2,34 @@
 Decides between spellings that look almost the same to the Vietnamese recognizer.
 
 AsterNet picks the best letter for every column of the picture on its own. With small or blurred
-accents that gives syllables that do not exist ("khộng", "Ghắc") although the right spelling was
-nearly as likely. Here every word is weighed again against its look-alikes: the probability that
-the recognizer gives to the whole word, averaged over all readings of the line, plus how common the
-syllable is in Vietnamese. Common words win only where the picture leaves it open.
+accents that gives syllables that do not exist ("khộng", "Ghắc") or do not fit ("cô đãng nhớ ai")
+although the right spelling was nearly as likely. Here every word is weighed again against its
+look-alikes: the probability that the recognizer gives to the whole word, averaged over all readings
+of the line, plus how well the syllable follows the one before it. Usual words win only where the
+picture leaves it open.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from functools import lru_cache
+from itertools import combinations
 import re
 import unicodedata
 
 import numpy as np
 
+from vsf_core.vi_context import START, log_frequency, log_prob
 from vsf_core.vi_syllables import LOG_FREQUENCY
 
-UNKNOWN = -7.0  # log frequency of a syllable that is not in the list; the rarest listed one has -6
-WEIGHT = 0.8  # of the syllable frequency against the picture
+WEIGHT = 0.7  # of the language against the picture
+NAME_WEIGHT = 0.35  # the same for names, which seldom are the most usual word
 CERTAIN = -0.01  # mean log probability from which a word needs no second look
-# In period films "ngươi" is as common as "người", and the picture alone has to decide between them
-_FREQUENCY = {**LOG_FREQUENCY, "ngươi": LOG_FREQUENCY["người"]}
+GAP = 0.003  # probability of a space from which two letters may belong to different words
+HOPELESS = 12.0  # a spelling this much less likely in the picture is not considered
 _LETTERS = "abcdeghiklmnopqrstuvxy"
 _WORD = re.compile(r"(\W*)(\w+)(\W*)")
+_MARKS = "\"'“”‘’([{-–.,!?:;…"
 
 
 def _plain(word: str) -> str:
@@ -50,6 +54,15 @@ def _look_alikes(word: str) -> tuple[str, ...]:
                 forms.add(plain[:i] + plain[i + 1 :])
                 forms.update(plain[:i] + c + plain[i + 1 :] for c in _LETTERS)
     return tuple(sorted({s for form in forms for s in _BY_PLAIN.get(form, ())} - {word}))
+
+
+def unknown_words(text: str) -> int:
+    """How many words are no Vietnamese syllable."""
+    return sum(word not in LOG_FREQUENCY for word in re.findall(r"[^\W\d_]+", text.lower()))
+
+
+def _may_be_word(text: str) -> bool:
+    return _plain(text.strip(_MARKS)) in _BY_PLAIN
 
 
 def ctc_log_prob(log_probs: np.ndarray, ids: list[int]) -> float:
@@ -89,45 +102,137 @@ class Speller:
                 has_letter = True
         return spans
 
+    def _letters_in_time(self, log_probs: np.ndarray) -> list[tuple[int, int]]:
+        """First and last time step of every letter or mark the recognizer reads, spaces left out."""
+        letters: list[tuple[int, int]] = []
+        previous = 0
+        for t, char in enumerate(log_probs.argmax(axis=1).tolist()):
+            if char not in (0, self._ids[" "]):
+                if char == previous:
+                    letters[-1] = (letters[-1][0], t)
+                else:
+                    letters.append((t, t))
+            previous = char
+        return letters
+
+    def _cut(self, log_probs: np.ndarray, words: list[str]) -> list[np.ndarray] | None:
+        """The part of a reading that shows each word; None when the reading does not fit the words."""
+        spans = self._word_spans(log_probs)
+        if len(spans) != len(words):
+            # Other spaces than in `words`: go by the number of letters
+            letters = self._letters_in_time(log_probs)
+            if len(letters) != sum(map(len, words)):
+                return None
+            spans, i = [], 0
+            for word in words:
+                begin = letters[i - 1][1] + 1 if i else 0
+                i += len(word)
+                spans.append((begin, letters[i][0] if i < len(letters) else len(log_probs)))
+        return [log_probs[a:b] for a, b in spans]
+
+    def _with_missing_spaces(self, words: list[str], runs: list[np.ndarray]) -> list[str]:
+        """Split words that do not exist where a reading saw a hint of a space ("vịnày" -> "vị này")."""
+        total = sum(map(len, words))
+        aligned = [(log_probs, letters) for log_probs in runs if len(letters := self._letters_in_time(log_probs)) == total]
+        result: list[str] = []
+        position = 0
+        for word in words:
+            first, position = position, position + len(word)
+            core = word.strip(_MARKS).lower()
+            if core in LOG_FREQUENCY or core.isascii() or not core.isalpha() or not aligned:
+                result.append(word)
+                continue
+            gaps = [
+                i
+                for i in range(1, len(word))
+                if max(
+                    float(p[at[first + i - 1][1] : at[first + i][0] + 1, self._ids[" "]].max()) for p, at in aligned
+                )
+                >= np.log(GAP)
+            ]
+            result += self._split(word, gaps)
+        return result
+
+    @staticmethod
+    def _split(word: str, gaps: list[int]) -> list[str]:
+        """Split at as many of the gaps as possible so that every part may be a syllable."""
+        for count in range(min(len(gaps), 5), 0, -1):
+            for chosen in combinations(gaps, count):
+                parts = [word[a:b] for a, b in zip((0, *chosen), (*chosen, len(word)))]
+                if all(map(_may_be_word, parts)):
+                    return parts
+        return [word]
+
     def respell(self, text: str, runs: list[tuple[str, np.ndarray]]) -> str:
         """`text` with doubtful words replaced; runs: (greedy text, log probabilities) of readings of this line."""
-        words = text.split()
-        usable = []
-        for read, log_probs in runs:
-            if len(read.split()) != len(words) or _plain(read)[:1] == "":
-                continue
-            spans = self._word_spans(log_probs)
-            if len(spans) == len(words):
-                usable.append([log_probs[a:b] for a, b in spans])
+        readings = [log_probs for read, log_probs in runs if _plain(read)[:1]]
+        words = self._with_missing_spaces(text.split(), readings)
+        usable = [pieces for log_probs in readings if (pieces := self._cut(log_probs, words)) is not None]
         if not usable:
-            return text
-        return " ".join(self._choose(word, [run[i] for run in usable]) for i, word in enumerate(words))
+            return " ".join(words)
+        options = [self._options(word, [run[i] for run in usable]) for i, word in enumerate(words)]
+        names = _names(words)
+        # Most likely sequence: for every possible last syllable the best way to get there
+        paths: dict[str, tuple[float, list[str]]] = {START: (0.0, [])}
+        for choices, is_name in zip(options, names):
+            reached: dict[str, tuple[float, list[str]]] = {}
+            for spelling, syllable, look in choices:
+                score, path = max(
+                    (
+                        (before + look + _language(previous, syllable, is_name), path)
+                        for previous, (before, path) in paths.items()
+                    ),
+                    key=lambda p: p[0],
+                )
+                last = START if not spelling[-1].isalnum() else syllable
+                if last not in reached or score > reached[last][0]:
+                    reached[last] = (score, [*path, spelling])
+            paths = reached
+        return " ".join(max(paths.values(), key=lambda p: p[0])[1])
 
-    def _choose(self, word: str, pieces: list[np.ndarray]) -> str:
+    def _options(self, word: str, pieces: list[np.ndarray]) -> list[tuple[str, str, float]]:
+        """Possible spellings of a word: (as written, bare syllable or "", log probability in the picture)."""
         parts = _WORD.fullmatch(word)
         if parts is None or not parts[2].isalpha() or any(c not in self._ids for c in word):
-            return word
+            return [(word, "", 0.0)]
         before, core, after = parts.groups()
 
         def seen(candidate: str) -> float:
             ids = [self._ids[c] for c in before + candidate + after]
             return sum(max(ctc_log_prob(p, ids), -40.0) for p in pieces) / len(pieces)
 
-        def frequency(candidate: str) -> float:
-            return WEIGHT * _FREQUENCY.get(candidate.lower(), UNKNOWN)
-
         look = seen(core)
+        options = [(word, core.lower(), look)]
         if look > CERTAIN:
-            return word
-        best, best_score = core, look + frequency(core)
-        for other in _look_alikes(core.lower()):
+            return options
+        for syllable in _look_alikes(core.lower()):
+            other = syllable
             if core.isupper() and len(core) > 1:
-                other = other.upper()
-            elif core[0].isupper() and not (core[0] == "I" and other[0] == "l"):  # I and l look the same
-                other = other[0].upper() + other[1:]
-            if frequency(other) <= best_score or any(c not in self._ids for c in other):
-                continue  # cannot win even if the picture showed it perfectly
-            score = seen(other) + frequency(other)
-            if score > best_score:
-                best, best_score = other, score
-        return before + best + after
+                other = syllable.upper()
+            elif core[0].isupper() and not (core[0] == "I" and syllable[0] == "l"):  # I and l look the same
+                other = syllable[0].upper() + syllable[1:]
+            if any(c not in self._ids for c in other):
+                continue
+            score = seen(other)
+            if score > look - HOPELESS:
+                options.append((before + other + after, syllable, score))
+        return options
+
+
+def _names(words: list[str]) -> list[bool]:
+    """Which words are part of a name: a capital inside a clause, or at its start before another capital."""
+    capital = [w.strip(_MARKS)[:1].isupper() for w in words]
+    if all(w.upper() == w for w in words):
+        return [False] * len(words)
+    names = []
+    for i, word in enumerate(words):
+        starts_clause = i == 0 or words[i - 1][-1] in ".!?:"
+        followed = i + 1 < len(words) and capital[i + 1] and word[-1].isalnum()
+        names.append(capital[i] and (not starts_clause or followed))
+    return names
+
+
+def _language(previous: str, syllable: str, is_name: bool) -> float:
+    if not syllable:
+        return 0.0
+    return NAME_WEIGHT * log_frequency(syllable) if is_name else WEIGHT * log_prob(previous, syllable)

@@ -18,6 +18,7 @@ from vsf_core.original_detector import (
     iter_original_segments,
     second_filtration,
 )
+from vsf_core.stable_reader import LineRead
 
 FPS = 25.0
 W, H = 640, 360
@@ -397,11 +398,11 @@ def test_pipeline_reads_vietnamese_cues_from_the_darkest_image(monkeypatch):
         def learn_overlays(self, image):
             assert image is None
 
-        def recognize_cue(self, got_raw, got_darkest, min_confidence):
+        def read_cue(self, got_raw, got_darkest, min_confidence):
             number = int(got_darkest[0, 0, 0])
             assert got_raw[0, 0, 0] == number + 9
             time.sleep(0.02 if number % 3 == 0 else 0.0)  # threads finish out of order
-            return ("", 0.0) if number == 5 else (text_of(number), 0.99)
+            return [] if number == 5 else [LineRead(text_of(number), 0.99, (0, 0, 60, 20))]
 
     entries = pipeline.run_extraction_pipeline("x.mp4", ScanConfig(detector="original"), ocr_engine=Engine())
     expected = [(n * 1000, n * 1000 + 900, text_of(n)) for n in range(40) if n != 5]

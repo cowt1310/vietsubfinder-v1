@@ -45,6 +45,8 @@ d:\VideoSubFinder\
 │   ├── detector.py                     # Dò phân đoạn chữ + Ring Buffer + AnchorMask tinh chỉnh biên + K-Means
 │   ├── original_detector.py            # Chế độ dò theo luật bản C++ gốc (ScanConfig.detector="original", mặc định TẮT)
 │   ├── stable_reader.py                # Đọc câu tiếng Việt cho chế độ trên: xóa nền động, đối chiếu 2 bộ đọc
+│   ├── static_overlay.py / subtitle_layout.py  # Học watermark cố định và chỗ đứng của sub trong từng phim
+│   ├── vi_spelling.py / vi_context.py  # Chọn dấu cho chữ còn mơ hồ theo ảnh và từ đứng cạnh (vi_syllables.py, vi_bigrams.npz)
 │   ├── ocr_engine.py                   # RapidOCR DBNet (GPU DirectML) + gom dòng + zoom 1 từ + AsterNet/PP-OCR
 │   ├── vi_recognizer.py                # AsterNet BiLSTM+CTC tiếng Việt trên CPU AVX2
 │   ├── pipeline.py                     # Luồng kết nối detector -> OCR -> Raw<->KMeans fallback -> gom trùng live
@@ -63,6 +65,7 @@ d:\VideoSubFinder\
 │   └── cleaner_dialog.py               # Cửa sổ Lọc Rác 2 tầng (Offline + AI Vision/Text), Diff preview, quản lý key
 ├── scripts/
 │   ├── build_exe.ps1                   # Đóng gói PyInstaller --onedir vào dist\VideoSubFinderModern\
+│   ├── build_vi_bigrams.py             # Tạo lại vsf_core/vi_bigrams.npz từ Wikipedia tiếng Việt
 │   └── diagnose_clip.py                # CLI truy vết detector -> anchor -> OCR -> cleaner cho đoạn clip bất kỳ
 └── tests/                              # Bộ kiểm thử tự động pytest (hiện 58 test cases)
     ├── test_detector_generalization.py # Đa FPS (23.976/25/29.97/60), VFR PTS, sub vàng, hộp mờ, fade, cắt A->B
@@ -108,7 +111,10 @@ d:\VideoSubFinder\
 - Mỗi dòng được đọc bằng AsterNet và bộ đọc đa ngôn ngữ PP-OCRv6. Hai bên khớp thì chắc chắn; dòng Trung/Nhật/Hàn và watermark mờ (`FAINT`) bị bỏ; chỉ một bên đọc được thì giữ với độ tự tin 0.5 để soát tay.
 - Watermark đứng yên suốt phim: `static_overlay.py` cộng 60 thời điểm để đọc ra chữ của nó, `is_overlay` bỏ đúng dòng đó. `keep_bright` làm tối phần mờ hơn sub để watermark nằm cùng hàng không lẫn vào.
 - AsterNet đọc mỗi dòng 5 lần ở vị trí/độ rộng hơi khác (`_variations`) rồi bỏ phiếu. Đừng dừng sớm khi 2 lần đầu giống nhau: đã thử, mất khoảng 10 câu đúng dấu mỗi 300 câu.
-- `vi_spelling.py` cân lại chữ còn mơ hồ: xác suất CTC của cả từ cộng độ phổ biến của âm tiết (`vi_syllables.py`, lấy từ `wordfreq`, CC BY-SA 4.0). Chữ nhìn rõ không bao giờ bị đổi.
+- `vi_spelling.py` cân lại chữ còn mơ hồ: xác suất CTC của cả từ cộng khả năng âm tiết đó đứng sau âm tiết trước (`vi_context.py`), chọn cả chuỗi hợp lý nhất của dòng (Viterbi). Tên riêng (viết hoa giữa câu) chỉ dùng độ phổ biến với trọng số thấp. Chữ nhìn rõ (`CERTAIN`) không bao giờ bị đổi. Chữ dính nhau ("vịnày") được tách khi từ đó không tồn tại, bộ đọc có thấy khe hở (`GAP`) và mọi phần đều là âm tiết có thật.
+- Số liệu ngôn ngữ: `vi_syllables.py` (tần suất âm tiết từ `wordfreq`, CC BY-SA 4.0) và `vi_bigrams.npz` (568 nghìn cặp âm tiết đếm từ Wikipedia tiếng Việt/Wiki40B, CC BY-SA 3.0; tạo lại bằng `scripts/build_vi_bigrams.py`).
+- `cleaner._VI_SYLLABLE_RE` phải có đủ vần: từng thiếu "ưu" và "uyu" nên "Cứu", "Lưu", "Hữu" bị coi là rác.
+- `subtitle_layout.py` học dần chỗ đứng của sub (chiều cao, hàng, trục giữa) từ các dòng chắc chắn; dòng chỉ có 1-2 chữ cái mà nằm chỗ khác thì bỏ. Dòng từ 3 chữ cái trở lên không bao giờ bị bỏ vì vị trí.
 - `pipeline._read_in_parallel` đọc nhiều câu cùng lúc (tối đa 8 luồng) trong khi bộ dò vẫn chạy; mỗi phiên ONNX dùng 1 nhân, DBNet trên GPU có khóa.
 - DBNet ở đây dùng ảnh cạnh dài tối đa 1280 (`DETECT_MAX_SIDE`), nhanh hơn mặc định của RapidOCR (phóng cạnh ngắn lên 736).
 - Vị trí chữ (`text_alignment`, ô "Sub nằm lệch trái hoặc phải", CLI `--align any`): mặc định `center` như bản gốc; `any` bỏ luật căn giữa, nhận cả sub lệch nhưng thêm rác.

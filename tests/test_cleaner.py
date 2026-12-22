@@ -9,6 +9,7 @@ from vsf_core.cleaner import (
     clean_subtitles_offline,
     clean_surface_noise,
     strip_vietnamese_accents,
+    is_valid_vietnamese_syllable,
     vietnamese_cleanliness_score,
 )
 from vsf_core.models import SubtitleEntry
@@ -211,3 +212,9 @@ def test_cleaner_dialog_and_main_window_undo_headless(monkeypatch: pytest.Monkey
         assert not win.btn_undo.isEnabled()
     finally:
         win.close()
+
+
+def test_syllables_with_the_rhymes_uu_and_uyu_are_vietnamese():
+    for word in ("Cứu!", "lưu", "hữu", "mưu", "cừu", "Tửu", "Khuỷu"):
+        assert is_valid_vietnamese_syllable(word), word
+    assert vietnamese_cleanliness_score("Cứu!") >= 0.7
