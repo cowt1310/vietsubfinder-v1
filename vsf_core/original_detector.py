@@ -14,15 +14,17 @@ with the values of its default general.cfg and centred text alignment. The idea 
 Deliberate differences from the C++ code: frames larger than 1280x720 are analysed at that size (the
 rules check every frame, which is slow at 1080p; returned crops keep full size), a frame without
 any clear edge gives an empty mask (the C++ thresholds are relative, so they turn a black frame
-fully white and compression noise into strokes), and a cue still visible at the end of the scan
-range is emitted instead of lost.
+fully white and compression noise into strokes), a cue still visible at the end of the scan range
+is emitted instead of lost, a permanent translucent watermark is taken out of every frame first (it
+would hide short subtitles on its row), and every frame is checked for the letters of the current
+cue, so that a line shown twice with only a frame or two in between gives two segments.
 """
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor, TimeoutError as FutureTimeout
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import multiprocessing
 import os
 from pathlib import Path
@@ -32,12 +34,18 @@ from typing import Callable, Iterator
 import cv2
 import numpy as np
 
+from vsf_core import workload
 from vsf_core.detector import VideoMetadata, apply_kmeans_text_filter, probe_video
+from vsf_core.letter_tracker import LetterTracker, TrackedText
 from vsf_core.models import CandidateSegment, ScanConfig
+from vsf_core.static_overlay import StaticOverlay
 
 
 MAX_WORK_WIDTH, MAX_WORK_HEIGHT = 1280, 720
 FADE_MS = 500  # subtitles that fade in are fully visible after this time
+SHOWN = 0.5  # _Stored.presence from which on a frame shows the subtitle
+PATTERN_POINTS = 6000  # pixels that _Stored.presence looks at
+ABOVE = 0.12  # share of the frame height that is kept above the region: room for one more line of text
 # A step of 24 levels in one YUV channel gives edge strength 16 * 24. Without any edge that strong there is no
 # readable text, only compression noise that the relative thresholds would blow up into strokes.
 MIN_EDGE_PEAK = 16 * 24
@@ -77,7 +85,7 @@ class _FrameData:
     """One analysed frame. `luma` is Y + 255 so that 0 can mean "not stable"."""
 
     pos_ms: int
-    bgr: np.ndarray
+    bgr: np.ndarray  # the region and what is kept above it; the other pictures show the region only
     found: bool
     text: np.ndarray
     edges: np.ndarray
@@ -96,13 +104,38 @@ class _Stored:
     darkest: np.ndarray | None = None  # per-pixel minimum over the frames that show this subtitle
 
     level: float = 0.0  # brightness on the strokes, to tell fully shown text from a fade
+    end: int = -1  # first frame after the subtitle, once that is known
+    gone_at: int | None = None  # first frame from `end` on that no longer shows its letters, once one was seen
+    above: int = 0  # rows of the colour pictures above the region
+    _pattern: tuple[np.ndarray, np.ndarray, np.ndarray] | None = field(default=None, repr=False)
+
+    def presence(self, bgr: np.ndarray) -> float:
+        """
+        How much of this subtitle a crop shows: about 1 with all of it, 0 without it.
+
+        It is the slope of the crop against the subtitle's own picture, on the letters and what surrounds
+        them. Strokes of a watermark or of a scene behind the letters hardly count, and a bright scene
+        does not pass for white letters, as it has no contrast where the letters have theirs.
+        """
+        if self._pattern is None or self._pattern[0] is not self.bgr:
+            height, width = self.bgr.shape[:2]
+            near = cv2.dilate(self.text, np.ones((5, 5), np.uint8))
+            near = cv2.resize(near, (width, height - self.above), interpolation=cv2.INTER_NEAREST)
+            points = np.flatnonzero(near) + self.above * width
+            points = points[:: max(1, len(points) // PATTERN_POINTS)]
+            shape = self.bgr.reshape(-1, 3)[points].astype(np.float32)
+            shape -= shape.mean(axis=0)
+            self._pattern = self.bgr, points, shape
+        _, points, shape = self._pattern
+        power = float((shape * shape).sum())
+        return float((bgr.reshape(-1, 3)[points] * shape).sum()) / power if power else 0.0
 
     def darken(self, bgr: np.ndarray, luma: np.ndarray, elapsed_ms: int) -> None:
         """Add a frame to `darkest`, but only frames in which the text is fully faded in."""
         level = cv2.mean(luma, self.text)[0]
         if self.darkest is None or (elapsed_ms <= FADE_MS and level > 1.1 * self.level):
             self.bgr, self.darkest, self.level = bgr, bgr.copy(), level
-        elif level >= 0.85 * self.level:
+        elif level >= 0.85 * self.level and self.presence(bgr) >= SHOWN:
             cv2.min(self.darkest, bgr, self.darkest)
 
     def darken_between(self, crops: list[np.ndarray], luma_before: np.ndarray, luma_after: np.ndarray) -> None:
@@ -653,8 +686,9 @@ def _same_subtitle(
 # --------------------------------------------------------------------------- frame access
 
 
-def _analyse_frame(pos_ms: int, bgr: np.ndarray, rules: OriginalRules, scale: float = 1.0) -> _FrameData:
-    work = bgr if scale == 1.0 else cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+def _analyse_frame(pos_ms: int, bgr: np.ndarray, rules: OriginalRules, scale: float, above: int) -> _FrameData:
+    region = bgr[above:]
+    work = region if scale == 1.0 else cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     strokes, edges, y = _frame_masks(work, rules)
     h = work.shape[0]
     strokes[h - 2 :] = 0
@@ -665,29 +699,35 @@ def _analyse_frame(pos_ms: int, bgr: np.ndarray, rules: OriginalRules, scale: fl
     return _FrameData(pos_ms, bgr, True, text, edges, y.astype(np.int16) + 255)
 
 
-class _FrameWindow:
-    """Sequential ROI crops of the scan range, analysed on worker threads only when asked for."""
+class _FrameSource:
+    """
+    Decodes the scan range: crops of the region and what is right above it, without the watermark.
 
-    def __init__(self, meta: VideoMetadata, config: ScanConfig, rules: OriginalRules, scale: float, workers: int):
+    letter_tracker.py sees every frame first. The subtitles it finds divide the video: `next_free` hands
+    out the frames up to the next one of them and then returns None; `take_text` is that subtitle.
+    """
+
+    def __init__(self, meta: VideoMetadata, config: ScanConfig, scale: float, overlay: StaticOverlay | None):
         self._cap = cv2.VideoCapture(meta.path)
         if not self._cap.isOpened():
             raise RuntimeError(f"Không thể mở video: {meta.path}")
-        self._rules = rules
-        self._scale = scale
+        self._overlay = overlay
         self._fps = meta.fps
         self._frame_ms = max(1, int(round(1000.0 / meta.fps)))
         self._start_ms = max(0, config.start_ms)
         self._end_ms = max(0, config.end_ms)
         self._rect = config.roi.to_pixel_rect(meta.width, meta.height)
+        self.above = min(self._rect[1], round(ABOVE * meta.height))
         self._decode_idx = 0
         self._last_pts = -1
+        self._shown_until = 0
         self.decoded = 0
-        self._raw: OrderedDict[int, tuple[int, np.ndarray]] = OrderedDict()
-        self._jobs: dict[int, Future[_FrameData]] = {}
-        self._stable: dict[int, tuple[bool, np.ndarray, np.ndarray]] = {}
-        self.last: int | None = None  # index of the last frame once known
-        self.workers = workers
-        self._pool = ThreadPoolExecutor(max_workers=self.workers, thread_name_prefix="vsf-frame")
+        self.pos_ms = self._start_ms  # of the last frame handed out
+        self._tracker = LetterTracker(round(meta.height * scale), scale, self.above, config.text_alignment == "any")
+        self._waiting: deque[tuple[int, int, np.ndarray]] = deque()  # number, moment, crop
+        self._texts: deque[TrackedText] = deque()
+        self._text: TrackedText | None = None
+        self._ended = False
         if self._start_ms > 0:
             # Land early and step forward: keyframe jumps in cap.set() must not skew timestamps
             self._cap.set(cv2.CAP_PROP_POS_MSEC, max(0, self._start_ms - 1500))
@@ -695,14 +735,13 @@ class _FrameWindow:
             self._decode_idx = max(0, int(round(landed))) if landed is not None and landed >= 0 else 0
 
     def close(self) -> None:
-        self._pool.shutdown(wait=True, cancel_futures=True)
         self._cap.release()
 
-    def _read(self) -> bool:
+    def _read(self) -> tuple[int, np.ndarray] | None:
         while True:
             ok, frame = self._cap.read()
             if not ok or frame is None:
-                return False
+                return None
             calc = int(round(self._decode_idx * 1000.0 / self._fps))
             pts = self._cap.get(cv2.CAP_PROP_POS_MSEC)
             if pts is not None and pts >= 0.0 and (self._last_pts < 0 or pts > self._last_pts):
@@ -714,11 +753,88 @@ class _FrameWindow:
             if pos < self._start_ms:
                 continue
             if self._end_ms > 0 and pos > self._end_ms:
-                return False
+                return None
             x1, y1, x2, y2 = self._rect
-            self._raw[self.decoded] = (pos, frame[y1:y2, x1:x2].copy())
-            self.decoded += 1
-            return True
+            crop = frame[y1 - self.above : y2, x1:x2].copy()
+            if self._overlay is not None:
+                self._overlay.erase(crop[self.above :])
+            self._shown_until = pos + self._frame_ms
+            return pos, crop
+
+    def next_free(self) -> tuple[int, np.ndarray] | None:
+        """The next frame that shows none of the subtitles found; None where one of them or the end is reached."""
+        tracker = self._tracker
+        while self._text is None:
+            if self._waiting:
+                number, pos, crop = self._waiting[0]
+                if self._texts and self._texts[0].first <= number:
+                    self._text = self._texts.popleft()
+                    while self._waiting and self._waiting[0][0] < self._text.end:
+                        self._waiting.popleft()
+                    break
+                if number < tracker.settled:
+                    self._waiting.popleft()
+                    self.pos_ms = pos
+                    return pos, crop
+                if tracker.open_since is not None and tracker.open_since <= number < tracker.decided:
+                    self._waiting.popleft()  # shows the subtitle that is still on screen
+                    continue
+            elif self._ended:
+                if self._texts:
+                    self._text = self._texts.popleft()
+                break
+            frame = None if self._ended else self._read()
+            if frame is not None:
+                self._waiting.append((self.decoded, *frame))
+                self.decoded += 1
+                tracker.add(*frame)
+            elif not self._ended:
+                self._ended = True
+                tracker.finish(self.end_pos())
+            self._texts.extend(tracker.take())
+        return None
+
+    @property
+    def next_text(self) -> TrackedText | None:
+        return self._text
+
+    def take_text(self) -> TrackedText | None:
+        text, self._text = self._text, None
+        return text
+
+    def end_pos(self) -> int:
+        """Moment the last frame of the range stops being shown."""
+        return self._shown_until
+
+
+class _FrameWindow:
+    """The frames up to the next subtitle of the source, analysed on worker threads only when asked for."""
+
+    def __init__(
+        self, source: _FrameSource, rules: OriginalRules, scale: float, workers: int, pool: ThreadPoolExecutor
+    ):
+        self._source = source
+        self._rules = rules
+        self._scale = scale
+        self.above = source.above
+        self.decoded = 0
+        self._raw: OrderedDict[int, tuple[int, np.ndarray]] = OrderedDict()
+        self._jobs: dict[int, Future[_FrameData]] = {}
+        self.last: int | None = None  # index of the last frame once known
+        self._end_ms = 0  # moment that frame leaves the screen
+        self._followed: list[_Stored] = []  # finished subtitles whose letters may still be on screen
+        self.workers = workers
+        self._pool = pool
+
+    def _read(self) -> bool:
+        frame = self._source.next_free()
+        if frame is None:
+            text = self._source.next_text
+            self._end_ms = text.start_ms if text is not None else self._source.end_pos()
+            return False
+        self._raw[self.decoded] = frame
+        self.decoded += 1
+        return True
 
     def has(self, idx: int) -> bool:
         while self.last is None and self.decoded <= idx:
@@ -730,7 +846,7 @@ class _FrameWindow:
         """Start analysing frame idx in the background."""
         if self.has(idx) and idx not in self._jobs:
             pos, bgr = self._raw[idx]
-            self._jobs[idx] = self._pool.submit(_analyse_frame, pos, bgr, self._rules, self._scale)
+            self._jobs[idx] = self._pool.submit(_analyse_frame, pos, bgr, self._rules, self._scale, self.above)
 
     def get(self, idx: int) -> _FrameData:
         """Analysed frame; past the end the last frame repeats, as in the original player."""
@@ -747,7 +863,7 @@ class _FrameWindow:
 
     def end_pos(self) -> int:
         """Moment the last frame stops being shown."""
-        return self._raw[self.last][0] + self._frame_ms
+        return self._end_ms
 
     def request_stable(self, idx: int) -> None:
         for i in range(idx, idx + self._rules.sub_frame_length):
@@ -783,25 +899,53 @@ class _FrameWindow:
                 return i + 1
         return idx
 
+    def skip_rest(self, tick: Callable[[], bool], last_start_ms: int | None) -> None:
+        """Pass over the frames that nobody looked at, up to the next subtitle of the source."""
+        while self.last is None and tick():
+            if last_start_ms is not None and self._source.pos_ms >= last_start_ms:
+                return
+            self.forget_before(self.decoded)
+            self.has(self.decoded)
+
     def forget_before(self, idx: int) -> None:
         if self.last is not None:
             idx = min(idx, self.last)
         while self._raw and next(iter(self._raw)) < idx:
-            old, _ = self._raw.popitem(last=False)
+            old, (_, crop) = self._raw.popitem(last=False)
             self._jobs.pop(old, None)
+            for stored in self._followed:
+                if stored.gone_at is None and old >= stored.end and stored.presence(crop) < SHOWN:
+                    stored.gone_at = old
+
+    def follow(self, stored: _Stored, end: int) -> None:
+        """From frame `end` on, which is still held, watch for the first frame without the letters of `stored`."""
+        stored.end, stored.gone_at = end, None
+        if not any(s is stored for s in self._followed):
+            self._followed.append(stored)
+
+    def follow_only(self, stored: _Stored) -> None:
+        self._followed = [s for s in self._followed if s is stored]
+
+    def shown_until(self, stored: _Stored, idx: int) -> bool:
+        """Whether every frame between the end of `stored` and frame idx shows its letters."""
+        if stored.gone_at is not None:
+            return stored.gone_at >= idx
+        return all(
+            stored.presence(crop) >= SHOWN for i, (_, crop) in self._raw.items() if stored.end <= i < idx
+        )
 
 
 # --------------------------------------------------------------------------- the scan
 
 
 def _find_text_start(
-    window: _FrameWindow, fn: int, rules: OriginalRules, tick: Callable[[int], bool], last_start_ms: int | None
+    window: _FrameWindow, fn: int, rules: OriginalRules, tick: Callable[[], bool], last_start_ms: int | None
 ) -> int | None:
     """Skip quickly over frames without stable text; return where detailed search should begin."""
     half = rules.sub_frame_length // 2
     first, second = half - 1, 2 * half - 1
     while window.has(fn):
-        if not tick(fn):
+        if not tick():
             return None
         if last_start_ms is not None and window.pos(fn) >= last_start_ms:
             return None
@@ -892,10 +1036,11 @@ def _skip_unchanged(window: _FrameWindow, fn: int, cur: _Stored, prev_edges: np.
     Next frame that needs a look while `cur` plainly stays on screen; fn when it needs the detailed one.
 
     A subtitle lasts sub_frame_length frames or more, so looking at every half of that length can
-    not miss one. Whenever anything differs, the frames in between are analysed one by one.
+    not miss one. The empty frames between two equal subtitles may be fewer: every crop is checked for
+    the letters. Whenever anything differs, the frames in between are analysed one by one.
     """
     step = rules.sub_frame_length // 2
-    if not window.has(fn + step):
+    if not window.has(fn + step) or any(cur.presence(window.crop(i)) < SHOWN for i in range(fn, fn + step + 1)):
         return fn
     window.request(fn)
     window.request(fn + step)
@@ -931,6 +1076,7 @@ def _scan_range(
     should_cancel: Callable[[], bool] | None = None,
     last_start_ms: int | None = None,
     workers: int = 1,
+    overlay: StaticOverlay | None = None,
 ) -> Iterator[CandidateSegment]:
     """
     Scan config.start_ms .. config.end_ms in this process.
@@ -942,16 +1088,14 @@ def _scan_range(
     rules = OriginalRules(
         frame_w=round(meta.width * scale), frame_h=round(meta.height * scale), alignment=config.text_alignment
     )
-    length = rules.sub_frame_length
     scan_start = max(0, config.start_ms)
     scan_end = meta.duration_ms if config.end_ms <= 0 else min(meta.duration_ms or config.end_ms, config.end_ms)
     total_ms = max(1, scan_end - scan_start)
-    window = _FrameWindow(meta, config, rules, scale, workers)
     t0 = time.perf_counter()
     last_report = 0.0
     cancelled = False
 
-    def tick(frame_no: int) -> bool:
+    def tick() -> bool:
         """Report progress; False when the user cancelled."""
         nonlocal last_report, cancelled
         if should_cancel and should_cancel():
@@ -960,155 +1104,208 @@ def _scan_range(
         now = time.perf_counter()
         if progress_cb and now - last_report >= 0.25:
             last_report = now
-            done = min(total_ms, int(frame_no * 1000.0 / meta.fps))
-            progress_cb(done, total_ms, frame_no / max(1e-3, now - t0))
+            done = min(total_ms, max(0, source.pos_ms - scan_start))
+            progress_cb(done, total_ms, source.decoded / max(1e-3, now - t0))
         return True
 
-    def segment(stored: _Stored, start: int, end: int) -> CandidateSegment | None:
-        """Final check that stable strokes still look like text, then build the segment."""
+    last_end_ms = -1
+    last_text: TrackedText | None = None
+
+    def segment(
+        raw: np.ndarray, darkest: np.ndarray, start: int, end: int, continues: bool = False, **more
+    ) -> CandidateSegment:
+        nonlocal last_end_ms
+        seen_until = max(last_end_ms, last_text.seen_until_ms if last_text is not None else -1)
+        continues = continues or (seen_until >= 0 and start - seen_until <= 1500.0 / meta.fps)
+        last_end_ms = end
+        above, crop = source.above, raw[source.above :]
+        return CandidateSegment(
+            start,
+            end,
+            apply_kmeans_text_filter(crop, config.kmeans_clusters) if config.use_kmeans_filter else crop,
+            raw_crop_bgr=crop,
+            darkest_crop_bgr=darkest[above:],
+            above_bgr=(raw[:above], darkest[:above]) if above else None,
+            continues=continues,
+            **more,
+        )
+
+    source = _FrameSource(meta, config, scale, overlay)
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vsf-frame")
+    try:
+        while not cancelled:
+            window = _FrameWindow(source, rules, scale, workers, pool)
+            if window.has(rules.sub_frame_length - 1):
+                yield from _scan_between(window, rules, segment, tick, last_start_ms)
+            window.skip_rest(tick, last_start_ms)
+            text = source.take_text()
+            if text is None or (last_start_ms is not None and max(text.start_ms, source.pos_ms) >= last_start_ms):
+                break
+            yield segment(text.raw, text.darkest, text.start_ms, text.end_ms, letters=text.letters)
+            last_text = text
+        if progress_cb and not cancelled:
+            progress_cb(total_ms, total_ms, source.decoded / max(1e-3, time.perf_counter() - t0))
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        source.close()
+
+
+def _scan_between(
+    window: _FrameWindow,
+    rules: OriginalRules,
+    segment: Callable[..., CandidateSegment],
+    tick: Callable[[], bool],
+    last_start_ms: int | None,
+) -> Iterator[CandidateSegment]:
+    """Subtitles by the rules of the C++ code in the frames of `window`."""
+    length = rules.sub_frame_length
+    last_segment: _Stored | None = None
+
+    def store(text: np.ndarray, frame: _FrameData, luma: np.ndarray, alt_bgr: np.ndarray | None = None) -> _Stored:
+        return _Stored(text, frame.edges, luma, frame.bgr, alt_bgr=alt_bgr, above=window.above)
+
+    def segments(stored: _Stored, begin: int, start: int, end: int) -> Iterator[CandidateSegment]:
+        """Final check that stable strokes still look like text, then the segment that starts at frame `begin`."""
+        nonlocal last_segment
         _, is_text = _filter_strokes(_keep_where(stored.text, stored.luma), stored.edges, stored.text.shape[0] - 1, rules)
         if not is_text:
-            return None
-        crop = stored.bgr
-        shown = apply_kmeans_text_filter(crop, config.kmeans_clusters) if config.use_kmeans_filter else crop
-        darkest = stored.darkest if stored.darkest is not None else crop
-        alternatives = [stored.alt_bgr] if stored.alt_bgr is not None else []
-        return CandidateSegment(start, end, shown, raw_crop_bgr=crop, alt_raw_crops=alternatives, darkest_crop_bgr=darkest)
+            return
+        yield segment(
+            stored.bgr,
+            stored.darkest if stored.darkest is not None else stored.bgr,
+            start,
+            end,
+            continues=last_segment is not None and window.shown_until(last_segment, begin),
+            alt_raw_crops=[stored.alt_bgr[window.above :]] if stored.alt_bgr is not None else [],
+        )
+        last_segment = stored
+        window.follow_only(stored)
 
-    try:
-        fn: int | None = 0
-        while fn is not None and not cancelled:
-            fn = _find_text_start(window, fn, rules, tick, last_start_ms)
-            if fn is None:
+    cancelled = False
+    fn: int | None = 0
+    while fn is not None and not cancelled:
+        fn = _find_text_start(window, fn, rules, tick, last_start_ms)
+        if fn is None:
+            break
+
+        search_start = fn
+        cur: _Stored | None = None  # subtitle on screen now
+        begin = end = -1  # its first frame; frames up to `end` are already accounted for
+        begin_ms = 0
+        prev: _Stored | None = None  # finished subtitle, held back in case the next one continues it
+        prev_begin = prev_begin_ms = prev_end_ms = 0
+        prev_edges = window.get(fn).edges
+        look_closely_until = 0
+
+        while True:
+            if not tick():
+                cancelled = True
                 break
+            at_end = not window.has(fn)
+            if cur is None and fn > end and not at_end:
+                start = window.next_possible_start(fn)
+                if start > fn:
+                    fn = start
+                    if fn - search_start >= length:
+                        break
+                    continue
+            settled = cur is not None and fn > end and fn - begin > length and not at_end
+            if settled and fn >= look_closely_until and window.pos(fn) - begin_ms > FADE_MS:
+                ahead = _skip_unchanged(window, fn, cur, prev_edges, rules)
+                if ahead > fn:
+                    prev_edges = window.get(fn).edges
+                    fn = ahead
+                    window.forget_before(fn)
+                    continue
+                look_closely_until = fn + length // 2
+            for i in range(length + window.workers):
+                window.request(fn + i)
+            is_text, text, luma = window.stable(fn)
+            frame = window.get(fn)
+            line_change = None
+            if fn == begin:
+                cur = store(text, frame, luma)
+            if cur is not None and fn - begin + 1 == length:
+                cur.alt_bgr = frame.bgr
 
-            search_start = fn
-            cur: _Stored | None = None  # subtitle on screen now
-            begin = end = -1  # its first frame; frames up to `end` are already accounted for
-            begin_ms = 0
-            prev: _Stored | None = None  # finished subtitle, held back in case the next one continues it
-            prev_begin = prev_begin_ms = prev_end_ms = 0
-            prev_edges = window.get(fn).edges
-            look_closely_until = 0
-
-            while True:
-                if not tick(fn):
-                    break
-                at_end = not window.has(fn)
-                if cur is None and fn > end and not at_end:
-                    start = window.next_possible_start(fn)
-                    if start > fn:
-                        fn = start
-                        if fn - search_start >= length:
-                            break
-                        continue
-                settled = cur is not None and fn > end and fn - begin > length and not at_end
-                if settled and fn >= look_closely_until and window.pos(fn) - begin_ms > FADE_MS:
-                    ahead = _skip_unchanged(window, fn, cur, prev_edges, rules)
-                    if ahead > fn:
-                        prev_edges = window.get(fn).edges
-                        fn = ahead
-                        window.forget_before(fn)
-                        continue
-                    look_closely_until = fn + length // 2
-                for i in range(length + window.workers):
-                    window.request(fn + i)
-                is_text, text, luma = window.stable(fn)
-                frame = window.get(fn)
-                line_change = None
-                if fn == begin:
-                    cur = _Stored(text, frame.edges, luma, frame.bgr)
-                if cur is not None and fn - begin + 1 == length:
-                    cur.alt_bgr = frame.bgr
-
-                if fn > end and is_text and not at_end:
-                    if cur is None:
-                        begin = end = fn
-                        begin_ms = frame.pos_ms
-                        cur = _Stored(text, frame.edges, luma, frame.bgr)
-                    elif _same_subtitle(
-                        cur.text, cur.luma, cur.edges, prev_edges, text, luma, frame.edges, rules
-                    ) and (
-                        fn - begin < 3 or (line_change := _line_change(cur, text, luma, frame.edges, rules)) is None
-                    ):
-                        if fn - begin + 1 == 3:
-                            cur = _Stored(text, frame.edges, luma, frame.bgr)  # past any fade-in
-                        cur.luma = _stable_luma(cur.luma, frame.luma, rules)
-                        cur.darken(frame.bgr, frame.luma, frame.pos_ms - begin_ms)
-                    elif line_change is not None and fn - begin < length:
-                        # Still appearing: too short to be a subtitle of its own, so the start stays
-                        cur = _Stored(text, frame.edges, luma, frame.bgr, alt_bgr=cur.alt_bgr)
-                    else:
-                        continues_prev = prev is not None and _same_stored(prev, cur, rules)
-                        if not continues_prev:
-                            if prev is not None:
-                                seg = segment(prev, prev_begin_ms, prev_end_ms)
-                                if seg is not None:
-                                    yield seg
-                            prev_begin, prev_begin_ms = begin, begin_ms
-                        same_rows = line_change is not None
-                        added, removed = line_change or _line_change(cur, text, luma, frame.edges, rules) or (None, None)
-                        if fn <= begin + 1 or added is not None:
-                            offset = 0  # the new letters are already there
-                        elif same_rows:
-                            offset = _line_change_offset(window, fn, cur, removed, rules)
-                        else:
-                            offset = _change_offset(window, fn, cur, prev_edges, rules)
-                        change = window.get(fn + offset)
-                        prev_end_ms = change.pos_ms
-                        if fn + offset - prev_begin >= length:
-                            if not continues_prev:
-                                prev = cur
-                        else:
-                            prev = None
-                        begin = end = fn + offset
-                        begin_ms = change.pos_ms
-                        # Replaced by the stable images as soon as the scan reaches frame `begin`
-                        cur = _Stored(text, frame.edges, luma, frame.bgr)
-                elif fn > end:
-                    if cur is not None:
-                        if prev is not None and _same_stored(prev, cur, rules):
-                            cur, begin, begin_ms, prev = prev, prev_begin, prev_begin_ms, None
-                        if at_end:
-                            end, end_ms = fn - 1, window.end_pos()
-                        else:
-                            offset = _vanish_offset(window, fn, cur, prev_edges, rules)
-                            end, end_ms = fn + offset - 1, window.get(fn + offset).pos_ms
-                        if end - begin + 1 < length and prev is not None and _same_by_edges(cur, prev, rules):
-                            cur, begin, begin_ms, prev = prev, prev_begin, prev_begin_ms, None
+            if fn > end and is_text and not at_end:
+                if cur is None:
+                    begin = end = fn
+                    begin_ms = frame.pos_ms
+                    cur = store(text, frame, luma)
+                elif _same_subtitle(
+                    cur.text, cur.luma, cur.edges, prev_edges, text, luma, frame.edges, rules
+                ) and (
+                    fn - begin < 3 or (line_change := _line_change(cur, text, luma, frame.edges, rules)) is None
+                ):
+                    if fn - begin + 1 == 3:
+                        cur = store(text, frame, luma)  # past any fade-in
+                    cur.luma = _stable_luma(cur.luma, frame.luma, rules)
+                    cur.darken(frame.bgr, frame.luma, frame.pos_ms - begin_ms)
+                elif line_change is not None and fn - begin < length:
+                    # Still appearing: too short to be a subtitle of its own, so the start stays
+                    cur = store(text, frame, luma, cur.alt_bgr)
+                else:
+                    continues_prev = prev is not None and _same_stored(prev, cur, rules)
+                    if not continues_prev:
                         if prev is not None:
-                            seg = segment(prev, prev_begin_ms, prev_end_ms)
-                            if seg is not None:
-                                yield seg
-                        if end - begin + 1 >= length:
-                            seg = segment(cur, begin_ms, end_ms)
-                            if seg is not None:
-                                yield seg
-                    cur = prev = None
-                    begin = -1
-                    if at_end:
-                        fn = None
-                        break
-                    if fn > end and fn - search_start >= length:
-                        break
-
-                # A new subtitle that belongs to the next range is established: ours are complete
-                if last_start_ms is not None and cur is not None and begin_ms >= last_start_ms and fn - begin >= length:
+                            yield from segments(prev, prev_begin, prev_begin_ms, prev_end_ms)
+                        prev_begin, prev_begin_ms = begin, begin_ms
+                    same_rows = line_change is not None
+                    added, removed = line_change or _line_change(cur, text, luma, frame.edges, rules) or (None, None)
+                    if fn <= begin + 1 or added is not None:
+                        offset = 0  # the new letters are already there
+                    elif same_rows:
+                        offset = _line_change_offset(window, fn, cur, removed, rules)
+                    else:
+                        offset = _change_offset(window, fn, cur, prev_edges, rules)
+                    change = window.get(fn + offset)
+                    prev_end_ms = change.pos_ms
+                    if fn + offset - prev_begin >= length:
+                        if not continues_prev:
+                            prev = cur
+                    else:
+                        prev = None
+                    begin = end = fn + offset
+                    begin_ms = change.pos_ms
                     if prev is not None:
-                        seg = segment(prev, prev_begin_ms, prev_end_ms)
-                        if seg is not None:
-                            yield seg
+                        window.follow(prev, begin)
+                    # Replaced by the stable images as soon as the scan reaches frame `begin`
+                    cur = store(text, frame, luma)
+            elif fn > end:
+                if cur is not None:
+                    if prev is not None and _same_stored(prev, cur, rules):
+                        cur, begin, begin_ms, prev = prev, prev_begin, prev_begin_ms, None
+                    if at_end:
+                        end, end_ms = fn - 1, window.end_pos()
+                    else:
+                        offset = _vanish_offset(window, fn, cur, prev_edges, rules)
+                        end, end_ms = fn + offset - 1, window.get(fn + offset).pos_ms
+                    if end - begin + 1 < length and prev is not None and _same_by_edges(cur, prev, rules):
+                        cur, begin, begin_ms, prev = prev, prev_begin, prev_begin_ms, None
+                    if prev is not None:
+                        yield from segments(prev, prev_begin, prev_begin_ms, prev_end_ms)
+                    if end - begin + 1 >= length:
+                        window.follow(cur, end + 1)
+                        yield from segments(cur, begin, begin_ms, end_ms)
+                cur = prev = None
+                begin = -1
+                if at_end:
                     fn = None
                     break
+                if fn > end and fn - search_start >= length:
+                    break
 
-                prev_edges = frame.edges
-                fn += 1
-                window.forget_before(fn)
+            # A new subtitle that belongs to the next range is established: ours are complete
+            if last_start_ms is not None and cur is not None and begin_ms >= last_start_ms and fn - begin >= length:
+                if prev is not None:
+                    yield from segments(prev, prev_begin, prev_begin_ms, prev_end_ms)
+                fn = None
+                break
 
-        if progress_cb and not cancelled:
-            progress_cb(total_ms, total_ms, window.decoded / max(1e-3, time.perf_counter() - t0))
-    finally:
-        window.close()
+            prev_edges = frame.edges
+            fn += 1
+            window.forget_before(fn)
 
 
 # --------------------------------------------------------------------------- several processes
@@ -1119,12 +1316,13 @@ _worker_shared: dict = {}
 
 
 def _scan_processes() -> int:
-    return max(1, min(8, (os.cpu_count() or 2) - 1))
+    return workload.worker_count()
 
 
-def _init_worker(cancel, done_ms) -> None:
+def _init_worker(cancel, done_ms, overlay: StaticOverlay | None) -> None:
     cv2.setNumThreads(1)
-    _worker_shared.update(cancel=cancel, done_ms=done_ms)
+    workload.lower_process_priority()
+    _worker_shared.update(cancel=cancel, done_ms=done_ms, overlay=overlay)
 
 
 def _scan_chunk(
@@ -1137,7 +1335,9 @@ def _scan_chunk(
     def progress(done: int, _total: int, _fps: float) -> None:
         done_ms[index] = min(size, max(0, config.start_ms + done - first_start_ms))
 
-    segments = _scan_range(meta, config, progress, cancel.is_set, last_start_ms)
+    segments = _scan_range(
+        meta, config, progress, cancel.is_set, last_start_ms, overlay=_worker_shared["overlay"]
+    )
     return [
         s for s in segments if s.start_ms >= first_start_ms and (last_start_ms is None or s.start_ms < last_start_ms)
     ]
@@ -1150,6 +1350,7 @@ def _scan_parallel(
     processes: int,
     progress_cb: Callable[[int, int, float], None] | None,
     should_cancel: Callable[[], bool] | None,
+    overlay: StaticOverlay | None,
 ) -> Iterator[CandidateSegment]:
     """Scan chunks of the video in separate processes and hand the segments over in order."""
     begin = max(0, config.start_ms)
@@ -1157,7 +1358,9 @@ def _scan_parallel(
     starts = list(range(begin, scan_end, CHUNK_MS))
     ctx = multiprocessing.get_context("spawn")  # the only method on Windows, and safe next to Qt threads
     cancel, done_ms = ctx.Event(), ctx.Array("q", len(starts))
-    pool = ProcessPoolExecutor(processes, mp_context=ctx, initializer=_init_worker, initargs=(cancel, done_ms))
+    # Each process has its own decoder; together they may use all cores, or one each when sharing the computer
+    decoders = 1 if config.share_cpu else max(1, (os.cpu_count() or 2) // processes)
+    pool = ProcessPoolExecutor(processes, mp_context=ctx, initializer=_init_worker, initargs=(cancel, done_ms, overlay))
     t0 = time.perf_counter()
 
     def report() -> None:
@@ -1173,7 +1376,8 @@ def _scan_parallel(
                 k = len(jobs)
                 last_start = starts[k + 1] if k + 1 < len(starts) else None
                 chunk_cfg = replace(config, start_ms=max(begin, starts[k] - _LEAD_MS))
-                jobs.append(pool.submit(_scan_chunk, meta, chunk_cfg, k, starts[k], last_start))
+                with workload.decoder_threads(decoders):  # submit() starts the processes
+                    jobs.append(pool.submit(_scan_chunk, meta, chunk_cfg, k, starts[k], last_start))
             while True:
                 if should_cancel and should_cancel():
                     return
@@ -1201,12 +1405,19 @@ def iter_original_segments(
     config: ScanConfig,
     progress_cb: Callable[[int, int, float], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    overlay: StaticOverlay | None = None,
 ) -> Iterator[CandidateSegment]:
-    """Stream subtitle segments of config.roi; same contract as detector.iter_subtitle_segments."""
+    """
+    Stream subtitle segments of config.roi; same contract as detector.iter_subtitle_segments.
+
+    `overlay` (static_overlay.learn_static_overlay) is taken out of every frame before anything looks at it.
+    """
     meta = probe_video(video_path)
     scan_end = meta.duration_ms if config.end_ms <= 0 else min(meta.duration_ms or config.end_ms, config.end_ms)
     processes = _scan_processes()
+    if config.share_cpu:
+        processes = min(processes, workload.worker_count(share_cpu=True))
     if processes > 1 and scan_end - max(0, config.start_ms) > 2 * CHUNK_MS:
-        yield from _scan_parallel(meta, config, scan_end, processes, progress_cb, should_cancel)
+        yield from _scan_parallel(meta, config, scan_end, processes, progress_cb, should_cancel, overlay)
     else:
-        yield from _scan_range(meta, config, progress_cb, should_cancel, workers=processes)
+        yield from _scan_range(meta, config, progress_cb, should_cancel, workers=processes, overlay=overlay)

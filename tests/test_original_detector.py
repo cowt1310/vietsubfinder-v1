@@ -19,17 +19,18 @@ from vsf_core.original_detector import (
     second_filtration,
 )
 from vsf_core.stable_reader import LineRead
+from vsf_core.static_overlay import StaticOverlay
 
 FPS = 25.0
 W, H = 640, 360
 FRAME_MS = 1000.0 / FPS
 
 
-def _draw_line(frame: np.ndarray, text: str, baseline: int, center_x: int = W // 2) -> None:
+def _draw_line(frame: np.ndarray, text: str, baseline: int, center_x: int = W // 2, outline: int = 6) -> None:
     font, scale = cv2.FONT_HERSHEY_SIMPLEX, 0.8
     (tw, _), _ = cv2.getTextSize(text, font, scale, 2)
     org = (center_x - tw // 2, baseline)
-    cv2.putText(frame, text, org, font, scale, (0, 0, 0), 6, cv2.LINE_AA)
+    cv2.putText(frame, text, org, font, scale, (0, 0, 0), outline, cv2.LINE_AA)
     cv2.putText(frame, text, org, font, scale, (255, 255, 255), 2, cv2.LINE_AA)
 
 
@@ -389,7 +390,7 @@ def test_pipeline_reads_vietnamese_cues_from_the_darkest_image(monkeypatch):
     cues = [CandidateSegment(i * 1000, i * 1000 + 900, raw + i, raw + i, [], darkest + i) for i in range(40)]
     monkeypatch.setattr(pipeline, "iter_original_segments", lambda **_: iter(cues))
 
-    monkeypatch.setattr(pipeline, "static_overlay_image", lambda *_: None)
+    monkeypatch.setattr(pipeline, "learn_static_overlay", lambda *_: None)
 
     def text_of(number: int) -> str:
         return hashlib.md5(bytes([number])).hexdigest()  # no two alike, or the pipeline would join them
@@ -398,7 +399,7 @@ def test_pipeline_reads_vietnamese_cues_from_the_darkest_image(monkeypatch):
         def learn_overlays(self, image):
             assert image is None
 
-        def read_cue(self, got_raw, got_darkest, min_confidence):
+        def read_cue(self, got_raw, got_darkest, min_confidence, *more):
             number = int(got_darkest[0, 0, 0])
             assert got_raw[0, 0, 0] == number + 9
             time.sleep(0.02 if number % 3 == 0 else 0.0)  # threads finish out of order
@@ -407,3 +408,173 @@ def test_pipeline_reads_vietnamese_cues_from_the_darkest_image(monkeypatch):
     entries = pipeline.run_extraction_pipeline("x.mp4", ScanConfig(detector="original"), ocr_engine=Engine())
     expected = [(n * 1000, n * 1000 + 900, text_of(n)) for n in range(40) if n != 5]
     assert [(e.start_ms, e.end_ms, e.text) for e in entries] == expected
+
+
+MARK = np.zeros((H, W), np.uint8)
+cv2.putText(MARK, "watermark of some site.example", (110, 335), cv2.FONT_HERSHEY_SIMPLEX, 0.8, 255, 2, cv2.LINE_AA)
+
+
+def _video_with_watermark(path: Path, n_frames: int, cues, text: str) -> Path:
+    """Bright, slowly moving scene with a translucent text that never leaves; `text` is shown behind it."""
+    rng = np.random.default_rng(3)
+    scene = cv2.resize(rng.integers(110, 200, (3, 10, 3), dtype=np.uint8), (W * 2, H), interpolation=cv2.INTER_CUBIC)
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), FPS, (W, H))
+    assert writer.isOpened()
+    share = (MARK / 255.0 * 0.3)[:, :, None]
+    for i in range(n_frames):
+        frame = scene[:, i // 4 : i // 4 + W].copy()
+        if any(first <= i < last for first, last in cues):
+            _draw_line(frame, text, 335)
+        writer.write(np.rint(frame * (1 - share) + 255 * share).astype(np.uint8))
+    writer.release()
+    return path
+
+
+@pytest.mark.parametrize("gap", [2, 3, 5])
+@pytest.mark.parametrize("phase", range(4))
+def test_same_line_shown_twice_with_a_short_gap_gives_two_segments(tmp_path, gap, phase):
+    first_end = 50 + phase
+    path = _make_video(tmp_path / "v.avi", 130, [(10, first_end, ["Sorry"]), (first_end + gap, 110, ["Sorry"])])
+    segs = _scan(path)
+    assert len(segs) == 2
+    _assert_bounds(segs[0], 10, first_end)
+    _assert_bounds(segs[1], first_end + gap, 110)
+    assert not segs[1].continues
+
+
+@pytest.mark.parametrize("phase", range(4))
+def test_gap_is_seen_when_a_watermark_is_taken_out_of_a_bright_scene(tmp_path, phase):
+    first_end = 50 + phase
+    path = _video_with_watermark(tmp_path / "v.avi", 130, [(10, first_end), (first_end + 3, 110)], "Sorry")
+    cfg = ScanConfig(roi=ROIBox(0.0, 0.70, 1.0, 1.0), detector="original")
+    ink = MARK[round(0.70 * H) :].astype(np.float32) / 255 * 0.3
+    segs = list(iter_original_segments(path, cfg, overlay=StaticOverlay(np.zeros((1, 1, 3), np.uint8), ink)))
+    assert len(segs) == 2
+    letters = np.zeros((H, W, 3), np.uint8)
+    _draw_line(letters, "Sorry", 335)
+    for seg, (first, last) in zip(segs, [(10, first_end), (first_end + 3, 110)]):
+        _assert_bounds(seg, first, last)
+        white = letters[-seg.raw_crop_bgr.shape[0] :].min(axis=2) == 255
+        assert (seg.darkest_crop_bgr[white].min(axis=1) >= 200).mean() > 0.9  # no empty frame got in
+
+
+def test_watermark_alone_gives_no_segment_when_it_is_taken_out(tmp_path):
+    path = _video_with_watermark(tmp_path / "v.avi", 60, [], "")
+    cfg = ScanConfig(roi=ROIBox(0.0, 0.70, 1.0, 1.0), detector="original")
+    ink = MARK[round(0.70 * H) :].astype(np.float32) / 255 * 0.3
+    assert len(list(iter_original_segments(path, cfg))) == 1
+    assert not list(iter_original_segments(path, cfg, overlay=StaticOverlay(np.zeros((1, 1, 3), np.uint8), ink)))
+
+
+def test_segment_continues_when_the_letters_stay_through_a_change_of_the_scene(tmp_path):
+    """A moment of a wild scene end the segment, but the text was there all the time."""
+    rng = np.random.default_rng(5)
+    writer = cv2.VideoWriter(str(tmp_path / "v.avi"), cv2.VideoWriter_fourcc(*"MJPG"), FPS, (W, H))
+    for i in range(110):
+        if 50 <= i < 66:
+            noise = rng.integers(0, 255, (H // 6, W // 6, 3), dtype=np.uint8)
+            frame = cv2.resize(noise, (W, H), interpolation=cv2.INTER_CUBIC)
+        else:
+            frame = np.full((H, W, 3), 70, np.uint8)
+        if 10 <= i < 100:
+            _draw_line(frame, "Hello my friend", 335)
+        writer.write(frame)
+    writer.release()
+    segs = _scan(tmp_path / "v.avi")
+    assert len(segs) == 2
+    assert not segs[0].continues
+    assert segs[1].continues
+
+
+def _entries_of(monkeypatch, cues):
+    """What the pipeline makes of (start_ms, end_ms, continues, text) segments."""
+    from vsf_core import pipeline
+    from vsf_core.models import CandidateSegment
+
+    crop = np.zeros((20, 60, 3), np.uint8)
+    segs = [CandidateSegment(a, b, crop, crop, [], crop + i, continues=c) for i, (a, b, c, _) in enumerate(cues)]
+    monkeypatch.setattr(pipeline, "iter_original_segments", lambda **_: iter(segs))
+    monkeypatch.setattr(pipeline, "learn_static_overlay", lambda *_: None)
+
+    class Engine:
+        def learn_overlays(self, image):
+            pass
+
+        def read_cue(self, raw, darkest, min_confidence, *more):
+            text = cues[int(darkest[0, 0, 0])][3]
+            return [LineRead(text, 0.99, (0, 0, 60, 20))] if text else []
+
+    entries = pipeline.run_extraction_pipeline("x.mp4", ScanConfig(detector="original"), ocr_engine=Engine())
+    return [(e.start_ms, e.end_ms, e.text) for e in entries]
+
+
+def test_line_shown_twice_stays_two_entries(monkeypatch):
+    cues = [(1000, 2000, False, "Nhận lỗi"), (2120, 3000, False, "Nhận lỗi")]
+    assert _entries_of(monkeypatch, cues) == [(1000, 2000, "Nhận lỗi"), (2120, 3000, "Nhận lỗi")]
+
+
+def test_pieces_of_one_line_become_one_entry(monkeypatch):
+    cues = [(1000, 2000, False, "Nhận lỗi"), (2000, 2400, True, ""), (3400, 4000, True, "Nhận lỗi")]
+    assert _entries_of(monkeypatch, cues) == [(1000, 4000, "Nhận lỗi")]
+
+
+def test_longest_piece_decides_what_the_line_says(monkeypatch):
+    cues = [(1000, 1300, False, "Khó thoát mắt mạng"), (1300, 3000, True, "Khó thoát mất mạng"), (3000, 3300, True, "Khó thoát mặt mạng")]
+    assert _entries_of(monkeypatch, cues) == [(1000, 3300, "Khó thoát mất mạng")]
+
+
+def test_line_that_appears_from_left_to_right_is_one_entry(monkeypatch):
+    cues = [(1000, 1280, False, "Cũng khó thoát cảnh mất mạ"), (1280, 3000, True, "Cũng khó thoát cảnh mất mạng, đạo hạnh tiêu tan")]
+    assert _entries_of(monkeypatch, cues) == [(1000, 3000, "Cũng khó thoát cảnh mất mạng, đạo hạnh tiêu tan")]
+    spoken = [(1000, 1900, False, "Ta nói"), (1900, 3000, True, "Ta nói ngươi đi đi")]
+    assert len(_entries_of(monkeypatch, spoken)) == 2
+
+
+def test_unread_segment_with_a_gap_keeps_equal_lines_apart(monkeypatch):
+    cues = [(1000, 2000, False, "Nhận lỗi"), (2000, 2400, False, ""), (2400, 4000, True, "Nhận lỗi")]
+    assert len(_entries_of(monkeypatch, cues)) == 2
+
+
+def _video_on_drifting_ornaments(path: Path, n_frames: int, cues, seed: int) -> Path:
+    """A camera glides over a carpet whose sharp pattern passes for strokes in every single frame."""
+    rng = np.random.default_rng(seed)
+    carpet = np.where(rng.random((H // 6, W * 2 // 6, 1)) < 0.4, 120, 50).astype(np.uint8)
+    carpet = cv2.cvtColor(cv2.resize(carpet, (W * 2, H), interpolation=cv2.INTER_NEAREST), cv2.COLOR_GRAY2BGR)
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), FPS, (W, H))
+    assert writer.isOpened()
+    for i in range(n_frames):
+        shift = np.float32([[1, 0, -0.6 * i], [0, 1, 0]])
+        frame = cv2.warpAffine(carpet, shift, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        for first, last, text in cues:
+            if first <= i < last:
+                _draw_line(frame, text, 335, outline=9)
+        writer.write(frame)
+    writer.release()
+    return path
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_short_word_is_found_on_a_scene_full_of_strokes(tmp_path, seed):
+    path = _video_on_drifting_ornaments(tmp_path / "carpet.avi", 60, [(25, 35, "Moi")], seed)
+    word = [s for s in _scan(path) if s.start_ms < 34 * FRAME_MS and s.end_ms > 26 * FRAME_MS]
+    assert word
+    seg = max(word, key=lambda s: min(s.end_ms, 35 * FRAME_MS) - max(s.start_ms, 25 * FRAME_MS))
+    _assert_bounds(seg, 25, 35, tol_frames=2)
+    assert seg.darkest_crop_bgr.max() > 200  # the letters are in the picture that will be read
+
+
+def test_what_stands_right_above_the_region_is_handed_over_with_the_segment(tmp_path):
+    path = _make_video(tmp_path / "above.avi", 40, [(5, 35, ["Dong thu nhat", "Dong thu hai"])], spacing=85)
+    (seg,) = _scan(path)
+    height = seg.raw_crop_bgr.shape[0]
+    assert height == round(0.3 * H)  # the region itself stays as chosen
+    for picture in seg.above_bgr:
+        assert picture.shape == (round(0.12 * H), W, 3)
+        assert picture.max() > 200  # shows the upper line
+
+
+def test_nothing_is_above_a_region_that_reaches_the_top(tmp_path):
+    path = _make_video(tmp_path / "top.avi", 40, [(5, 35, ["Dong thu nhat"])])
+    cfg = ScanConfig(roi=ROIBox(0.0, 0.0, 1.0, 1.0), detector="original")
+    (seg,) = list(iter_original_segments(path, cfg))
+    assert seg.above_bgr is None

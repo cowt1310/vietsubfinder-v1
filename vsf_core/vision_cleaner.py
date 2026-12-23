@@ -12,7 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
-from typing import Any, Callable
+from typing import Callable
 import cv2
 import numpy as np
 
@@ -24,10 +24,13 @@ from vsf_core.ai_cleaner import (
     _call_gemini_batch,
     _call_openai_compat_batch,
     _cancellable_sleep,
-    ai_change_is_safe,
+    Verdict,
+    build_ai_report,
+    is_certain,
+    judge_ai_answers,
     proofread_subtitles_with_ai,
 )
-from vsf_core.cleaner import CleanChange, CleanReport, vietnamese_cleanliness_score
+from vsf_core.cleaner import CleanReport, vietnamese_cleanliness_score
 from vsf_core.models import ROIBox, SubtitleEntry
 
 _VISION_SYSTEM_PROMPT = """Bạn là chuyên gia đọc phụ đề phim (Hardsub Vision OCR) siêu chính xác.
@@ -35,8 +38,8 @@ _VISION_SYSTEM_PROMPT = """Bạn là chuyên gia đọc phụ đề phim (Hardsu
 
 Quy tắc bắt buộc:
 1. Nhìn trực tiếp từng dải ảnh màu gốc theo ĐÚNG số thứ tự #1 đến #N và chép lại chính xác câu phụ đề xuất hiện trong dải đó.
-2. Gõ chuẩn dấu câu, chính tả, tách từ tự nhiên, giữ đúng dấu ba chấm "..." nếu trên ảnh có "...", và giữ nguyên ngôn ngữ gốc (không dịch).
-3. Nếu một dải ảnh KHÔNG có phụ đề, chỉ có nhiễu nền, hoặc chỉ chứa logo/watermark/tên miền web phim (ví dụ "Vietsub bởi...", "Subteam...") -> đặt "drop": true và "text": "".
+2. Gõ chuẩn dấu câu, chính tả, tách từ tự nhiên, giữ đúng dấu ba chấm "..." nếu trên ảnh có "...", KHÔNG thêm dấu chấm/phẩy cuối câu nếu trên ảnh không có, và giữ nguyên ngôn ngữ gốc (không dịch).
+3. Nếu một dải ảnh KHÔNG có phụ đề, chỉ có nhiễu nền, hoặc chỉ chứa logo/watermark/tên miền web phim (ví dụ "Vietsub bởi...", "Subteam...") -> đặt "drop": true và "text": "". Có chữ phụ đề nhưng không đọc được -> "drop": false và "text": "".
 4. Nếu một dải vừa có câu thoại vừa dính watermark web phim -> chỉ giữ câu thoại, bỏ watermark.
 5. KHÔNG được bỏ sót hoặc gộp số id. Trả về ĐÚNG đủ N phần tử theo thứ tự id từ 1 đến N.
 6. Chỉ trả về duy nhất một mảng JSON hợp lệ theo mẫu:
@@ -292,15 +295,19 @@ def proofread_subtitles_with_hybrid_vision(
     total_vision_batches = (len(vision_indices) + v_batch - 1) // v_batch if vision_indices else 0
 
     will_run_text_rest = (mode == "hybrid") and polish_rest_with_text
-    prelim_rest_count = len(entries) - len(vision_indices) if will_run_text_rest else 0
+    in_vision = set(vision_indices)
+    prelim_rest_count = (
+        sum(1 for i, e in enumerate(entries) if i not in in_vision and e.text.strip() and not is_certain(e))
+        if will_run_text_rest
+        else 0
+    )
     t_batch_size = max(5, min(80, int(config.batch_size)))
     est_text_batches = (prelim_rest_count + t_batch_size - 1) // t_batch_size if prelim_rest_count > 0 else 0
     total_steps = max(1, total_vision_batches + est_text_batches)
 
     active_model = [config.model.strip() or (DEFAULT_GEMINI_MODELS[0] if config.provider == "gemini" else "qwen2.5vl:7b")]
 
-    # Map orig_idx -> (new_text, drop_flag, reason_tag)
-    vision_decisions: dict[int, tuple[str, bool]] = {}
+    vision_verdicts: dict[int, Verdict] = {}
     fatal_config_error = False
 
     # 4. Run Contact-Sheet Vision batches. Gemini: one worker per API key (each key keeps its own
@@ -361,24 +368,11 @@ def proofread_subtitles_with_hybrid_vision(
                     should_cancel=should_cancel,
                 )
 
-            by_id: dict[int, dict[str, Any]] = {}
-            for obj in ai_items:
-                try:
-                    by_id[int(obj["id"])] = obj
-                except (KeyError, TypeError, ValueError):
-                    continue
-
+            verdicts, warning = judge_ai_answers([entries[i] for i in chunk_indices], ai_items, has_image=True)
+            if warning:
+                warnings.append(f"Ảnh ghép Vision {vb_idx + 1}/{total_vision_batches}: {warning}.")
             with state_lock:
-                for local_id, orig_idx in enumerate(chunk_indices, start=1):
-                    ai_obj = by_id.get(local_id)
-                    if ai_obj is None:
-                        continue
-                    drop_flag = bool(ai_obj.get("drop", False))
-                    new_text = str(ai_obj.get("text", "")).strip()
-                    orig_text = entries[orig_idx].text
-                    if not ai_change_is_safe(orig_text, new_text, drop_flag, has_image=True):
-                        new_text, drop_flag = orig_text, False  # keep the clean OCR line as-is
-                    vision_decisions[orig_idx] = (new_text, drop_flag or not new_text)
+                vision_verdicts.update((i, v) for i, v in zip(chunk_indices, verdicts) if v is not None)
 
         except FatalAIConfigError as exc:
             with state_lock:
@@ -415,9 +409,12 @@ def proofread_subtitles_with_hybrid_vision(
             warnings.append("Đã dừng AI Vision giữa chừng theo yêu cầu.")
 
     # 5. Optional lightweight AI Text polish on remaining cues that Vision didn't already process
-    text_decisions: dict[int, tuple[str, bool]] = {}
+    outcomes: dict[int, tuple[Verdict | None, str, float | None]] = {}
+    reasons = {"edit": "👁 AI Vision đọc ảnh gốc", "drop": "👁 AI Vision xóa rác/trống", "keep": "Giữ nguyên"}
+    for i, verdict in vision_verdicts.items():
+        outcomes[i] = (verdict, reasons[verdict.action], 0.99)  # now read from the picture by a second reader
     if will_run_text_rest and not fatal_config_error and not (should_cancel and should_cancel()):
-        rest_indices = [i for i in range(len(entries)) if i not in vision_decisions]
+        rest_indices = [i for i in range(len(entries)) if i not in vision_verdicts]
         if rest_indices:
             rest_entries = [entries[i] for i in rest_indices]
             rest_cfg = AICleanerConfig(
@@ -449,69 +446,9 @@ def proofread_subtitles_with_hybrid_vision(
                 active_model[0] = text_rep.used_model
             warnings.extend(text_rep.warnings)
 
-            # Map back 1-to-1 using text_rep.changes (guaranteed same order & length as rest_entries)
-            for orig_idx, ch in zip(rest_indices, text_rep.changes):
-                if ch.action == "removed":
-                    text_decisions[orig_idx] = ("", True)
-                elif ch.action == "edited":
-                    text_decisions[orig_idx] = (ch.after_text, False)
+            # One change per row, in the same order as rest_entries
+            back = {"removed": "drop", "edited": "edit", "keep": "keep"}
+            for i, ch in zip(rest_indices, text_rep.changes):
+                outcomes[i] = (Verdict(back[ch.action], ch.after_text), ch.reason, None)
 
-    # 6. Assemble final entries & chronological diff changes
-    out_entries: list[SubtitleEntry] = []
-    changes: list[CleanChange] = []
-    removed_count = 0
-    edited_count = 0
-
-    for idx, orig in enumerate(entries):
-        if idx in vision_decisions:
-            new_text, drop_flag = vision_decisions[idx]
-            if drop_flag or not new_text:
-                removed_count += 1
-                changes.append(
-                    CleanChange("removed", orig.start_ms, orig.end_ms, orig.text, "", "👁 AI Vision xóa rác/trống")
-                )
-                continue
-            out_entries.append(
-                SubtitleEntry(len(out_entries) + 1, orig.start_ms, orig.end_ms, new_text, 0.99, orig.crop_jpeg)
-            )
-            if new_text != orig.text:
-                edited_count += 1
-                changes.append(
-                    CleanChange("edited", orig.start_ms, orig.end_ms, orig.text, new_text, "👁 AI Vision đọc ảnh gốc")
-                )
-            else:
-                changes.append(CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, new_text, "Giữ nguyên"))
-        elif idx in text_decisions:
-            new_text, drop_flag = text_decisions[idx]
-            if drop_flag or not new_text:
-                removed_count += 1
-                changes.append(CleanChange("removed", orig.start_ms, orig.end_ms, orig.text, "", "AI loại bỏ dòng rác"))
-                continue
-            out_entries.append(
-                SubtitleEntry(
-                    len(out_entries) + 1, orig.start_ms, orig.end_ms, new_text, orig.confidence, orig.crop_jpeg
-                )
-            )
-            if new_text != orig.text:
-                edited_count += 1
-                changes.append(CleanChange("edited", orig.start_ms, orig.end_ms, orig.text, new_text, "AI sửa chính tả"))
-            else:
-                changes.append(CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, new_text, "Giữ nguyên"))
-        else:
-            out_entries.append(
-                SubtitleEntry(
-                    len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence, orig.crop_jpeg
-                )
-            )
-            changes.append(CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, orig.text, "Giữ nguyên"))
-
-    return CleanReport(
-        entries=out_entries,
-        changes=changes,
-        removed_count=removed_count,
-        merged_count=0,
-        edited_count=edited_count,
-        kept_count=len(out_entries),
-        warnings=warnings,
-        used_model=active_model[0],
-    )
+    return build_ai_report(entries, outcomes, warnings, active_model[0])

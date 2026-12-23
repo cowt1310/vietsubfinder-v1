@@ -97,7 +97,8 @@ def test_offline_cleaner_removes_gibberish_and_merges_multi_cue_duplicates() -> 
         SubtitleEntry(10, 221680, 222520, "Ông ta không đằm trềm nữa đầu", 0.80),
         SubtitleEntry(11, 222520, 222880, "Ông tà không dám lên nữa đâu", 0.91),
     ]
-    report = clean_subtitles_offline(entries, CleanOptions())
+    # Pauses of up to 720 ms inside one line: only joined when the user widens the gap
+    report = clean_subtitles_offline(entries, CleanOptions(max_merge_gap_ms=1500))
 
     # Expect: #1 (<250ms) removed, (#2+#3) merged, (#4+#5) merged, (#6..#9) merged, (#10+#11) merged -> 4 entries
     assert len(report.entries) == 4, f"Got {len(report.entries)}: {[e.text for e in report.entries]}"
@@ -136,7 +137,7 @@ def test_offline_cleaner_preserves_glued_dialogue_and_prefers_spaced_or_longer_c
         SubtitleEntry(4, 163000, 163480, "Cắc người còn khộng giữ được", 1.0),
         SubtitleEntry(5, 164320, 165520, "Các người còn không giữ được", 1.0),
     ]
-    report = clean_subtitles_offline(entries, CleanOptions())
+    report = clean_subtitles_offline(entries, CleanOptions(max_merge_gap_ms=1500))
     assert len(report.entries) == 3
     assert report.entries[0].text == "Thấysao?"
     assert report.entries[1].text == "Đôngy cố lên"
@@ -168,7 +169,7 @@ def test_cleaner_dialog_and_main_window_undo_headless(monkeypatch: pytest.Monkey
         SubtitleEntry(2, 2000, 2500, "/x", 0.55),  # 500ms suspect -> kept & flagged
         SubtitleEntry(3, 3000, 4000, "Tập 238\n[Vietsub bởi HHPANDA.ME]", 0.95),
         SubtitleEntry(4, 5000, 5400, "Châm phắp tốt quá", 0.85),
-        SubtitleEntry(5, 5600, 6200, "Châm phắp tốt quá", 0.92),
+        SubtitleEntry(5, 5400, 6200, "Châm phắp tốt quá", 0.92),
     ]
 
     dlg = SubtitleCleanerDialog(dirty_entries, language_hint="Tiếng Việt")

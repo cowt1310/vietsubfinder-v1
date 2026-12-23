@@ -9,6 +9,7 @@ import numpy as np
 import onnxruntime as ort
 from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR
 
+from vsf_core.gpu_detector import fix_input_shapes
 from vsf_core.stable_reader import LineRead, StableCueReader
 from vsf_core.vi_recognizer import VietnameseLineRecognizer
 
@@ -240,19 +241,28 @@ class SubtitleOCREngine:
 
         return "", 0.0
 
-    def read_cue(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float = 0.45) -> list[LineRead]:
+    def read_cue(
+        self,
+        raw: np.ndarray,
+        darkest: np.ndarray,
+        min_confidence: float = 0.45,
+        above: tuple[np.ndarray, np.ndarray] | None = None,
+        letters: np.ndarray | None = None,
+    ) -> list[LineRead]:
         """Vietnamese only: read a cue from what stayed the same on screen; see stable_reader.py. Thread-safe."""
-        return self._stable_reader().read(raw, darkest, min_confidence)
+        return self._stable_reader().read(raw, darkest, min_confidence, above, letters)
 
     def learn_overlays(self, image: np.ndarray | None) -> None:
-        """Set the permanent watermark that read_cue leaves out (None: there is none to learn)."""
-        if image is not None:
+        """Set the permanent watermark that read_cue leaves out (None: there is none, whatever the last video had)."""
+        if image is not None or self._cue_reader is not None:
             self._stable_reader().learn_overlays(image)
 
     def _stable_reader(self) -> StableCueReader:
         with self._cue_reader_lock:
             if self._cue_reader is None:
                 self._cue_reader = StableCueReader(self.provider_code)
+                if self.provider_code != "cpu":
+                    fix_input_shapes(self._cue_reader._detector)
             return self._cue_reader
 
     def recognize_crop(

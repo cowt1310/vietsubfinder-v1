@@ -69,6 +69,7 @@ class ScanConfig:
     kmeans_clusters: int = 3
     min_ocr_confidence: float = 0.45
     prefer_gpu: bool = True
+    share_cpu: bool = False  # use about half of the cores, so that other programs stay quick
     save_images_dir: str = ""
     detector: str = "default"  # "default" | "original" (rules of the C++ VideoSubFinder)
     text_alignment: str = "center"  # "center" | "any" (left or right too); detector "original" only
@@ -86,6 +87,13 @@ class CandidateSegment:
     alt_raw_crops: list[np.ndarray] = field(default_factory=list)
     # Darkest value of every pixel while the cue was visible (detector "original" only)
     darkest_crop_bgr: np.ndarray | None = None
+    # What stands right above the region at that time, as (raw, darkest): a subtitle may have one more line there
+    above_bgr: tuple[np.ndarray, np.ndarray] | None = None
+    # Strokes of the letters inside the region (maybe at a smaller scale), where letter_tracker.py found them
+    letters: np.ndarray | None = None
+    # The letters of the segment before this one were on screen until this one began (detector "original" only).
+    # With equal text both are one subtitle; without this flag it left the screen and was shown again.
+    continues: bool = False
 
 
 @dataclass(slots=True)

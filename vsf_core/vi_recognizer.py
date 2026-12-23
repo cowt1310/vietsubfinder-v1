@@ -106,6 +106,7 @@ class VietnameseLineRecognizer:
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_opts.log_severity_level = 3
         sess_opts.intra_op_num_threads = threads  # 0: all cores for one line; 1: callers run lines in parallel
+        sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")  # no busy waiting between lines
         self._session = ort.InferenceSession(
             str(onnx_path),
             sess_options=sess_opts,

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from bisect import bisect_right
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 import re
 import unicodedata
@@ -30,7 +31,9 @@ class CleanOptions:
     preserve_gibberish_for_vision: bool = False
     strip_noise_chars: bool = True
     merge_duplicates: bool = True
-    max_merge_gap_ms: int = 1500
+    # One frame at 24 fps. The scanner may cut one line in pieces that touch, but the shortest pause between
+    # two separate lines with the same words was 120 ms in eight episodes with manual subtitles.
+    max_merge_gap_ms: int = 60
     merge_similarity: float = 0.72
 
 
@@ -44,6 +47,7 @@ class CleanChange:
     before_text: str
     after_text: str
     reason: str = ""
+    sources: list[SubtitleEntry] = field(default_factory=list)  # what restore_change() puts back
 
 
 @dataclass(slots=True)
@@ -62,6 +66,9 @@ class CleanReport:
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 _NOISE_SYMBOL_RE = re.compile(r"[`~@#$%^&*_=+|\\<>]")
+CLEAR_CONFIDENCE = 0.85  # below it only one reader could read the line, or none could read it well
+WATERMARK_REASON = "Watermark"
+DOUBT = "Nghi ngờ"  # reasons that start with this are shown in the preview although the line stays
 _WORD_STRIP_PUNCT = "\"'“”‘’.,?!:;()[]{}…—–-/"
 
 # Exact Vietnamese syllable phonology on accent-stripped lowercase ASCII
@@ -237,6 +244,19 @@ def vietnamese_cleanliness_score(text: str) -> float:
     return max(0.0, min(1.0, score))
 
 
+def is_number_line(text: str) -> bool:
+    """A line of numbers only ("3!", "10"), such as a countdown."""
+    words = [w.strip(_WORD_STRIP_PUNCT) for w in text.split()]
+    return any(words) and all(w.isdigit() for w in words if w)
+
+
+def read_clearly(text: str, confidence: float) -> bool:
+    """True for a line that the readers were sure of and that makes sense: no filter and no AI may lose it."""
+    if confidence < CLEAR_CONFIDENCE:
+        return False
+    return is_number_line(text) or vietnamese_cleanliness_score(text) >= 0.65
+
+
 def clean_surface_noise(text: str) -> str:
     """Remove stray leading/trailing OCR punctuation and stray dashes/colons wedged inside sentences."""
     cleaned_lines: list[str] = []
@@ -263,18 +283,28 @@ def clean_surface_noise(text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
+def _has_keyword(line: str, keyword: str) -> bool:
+    if len(keyword) > 3:
+        return keyword in line
+    return re.search(rf"(?<!\w){re.escape(keyword)}(?!\w)", line) is not None  # "me" is not in "mem"
+
+
+def _is_watermark_line(line: str, keywords: list[str]) -> bool:
+    low_line = line.lower()
+    hits = [kw for kw in keywords if _has_keyword(low_line, kw)]
+    if not hits:
+        return False
+    # The built-in phrases also occur in speech ("Ta xem phim tại nhà"); a credit always names a site or a team
+    only_built_in = all(kw in DEFAULT_WATERMARK_KEYWORDS for kw in hits)
+    return not (only_built_in and all(is_valid_vietnamese_syllable(w) for w in line.split()))
+
+
 def _strip_watermark_lines(text: str, keywords: list[str]) -> str:
     """Remove only sub-lines matching any watermark keyword (preserves non-watermark sibling lines)."""
     low_kws = [kw.strip().lower() for kw in keywords if kw.strip()]
     if not low_kws:
         return text
-    kept_lines: list[str] = []
-    for line in text.splitlines():
-        low_line = line.lower()
-        if any(kw in low_line for kw in low_kws):
-            continue
-        kept_lines.append(line)
-    return "\n".join(kept_lines).strip()
+    return "\n".join(line for line in text.splitlines() if not _is_watermark_line(line, low_kws)).strip()
 
 
 def _normalize_accent_free(text: str) -> str:
@@ -306,6 +336,108 @@ def _are_fuzzy_duplicates(text_a: str, text_b: str, threshold: float) -> bool:
     ):
         return False
     return SequenceMatcher(None, na, nb).ratio() >= threshold
+
+
+def _is_piece_of(prev: SubtitleEntry, cur: SubtitleEntry, options: CleanOptions) -> bool:
+    """True when `cur` is the rest of the line `prev` that was cut in two, not a line of its own."""
+    if cur.start_ms - prev.end_ms > options.max_merge_gap_ms:
+        return False  # the screen was empty in between
+    na, nb = _normalize_accent_free(prev.text), _normalize_accent_free(cur.text)
+    if na and na == nb:
+        return True
+    if all(e.confidence >= CLEAR_CONFIDENCE and vietnamese_cleanliness_score(e.text) >= 0.90 for e in (prev, cur)):
+        # Both were read well, so different words mean different lines ("Quỷ dị", "Là quỷ dị"); one letter may be misread
+        return (
+            len(prev.text.split()) == len(cur.text.split())
+            and re.findall(r"\d+", na) == re.findall(r"\d+", nb)
+            and SequenceMatcher(None, na, nb).ratio() >= 0.9
+        )
+    return _are_fuzzy_duplicates(prev.text, cur.text, options.merge_similarity)
+
+
+def same_line(text_a: str, text_b: str) -> bool:
+    """True when both texts can be readings of one line (at least half of the letters agree)."""
+    na, nb = _normalize_accent_free(text_a), _normalize_accent_free(text_b)
+    return bool(na and nb) and SequenceMatcher(None, na, nb, autojunk=False).ratio() >= 0.5
+
+
+def _copy(entry: SubtitleEntry) -> SubtitleEntry:
+    return replace(entry)
+
+
+def _put_in_order(report: CleanReport) -> None:
+    report.entries.sort(key=lambda e: (e.start_ms, e.end_ms))
+    for i, entry in enumerate(report.entries, start=1):
+        entry.index = i
+    report.changes.sort(key=lambda c: (c.start_ms, c.end_ms))
+    report.kept_count = len(report.entries)
+
+
+def rescue_lost_lines(original: list[SubtitleEntry], report: CleanReport) -> CleanReport:
+    """
+    Last check of every cleaning: a line that was read clearly and is neither in the result nor removed as a
+    watermark comes back and is shown as doubtful. The stages before should never need it.
+    """
+    removed_on_purpose = {
+        c.start_ms for c in report.changes if c.action == "removed" and c.reason.startswith(WATERMARK_REASON)
+    }
+    # The entry that starts last at or before a line covers it; both lists are in time order
+    starts = [e.start_ms for e in report.entries]
+    rescued = 0
+    back: list[SubtitleEntry] = []
+    replaced: set[int] = set()
+    for line in original:
+        if line.start_ms in removed_on_purpose or not read_clearly(line.text, line.confidence):
+            continue
+        near = [i for i in range(*_span(starts, line.start_ms)) if line.start_ms <= max(report.entries[i].end_ms, starts[i])]
+        if any(_represents(report.entries[i].text, line.text) for i in near):
+            continue
+        replaced.update(i for i in near if starts[i] == line.start_ms)
+        back.append(_copy(line))
+        rescued += 1
+    if not rescued:
+        return report
+    times = {e.start_ms for e in back}
+    report.entries = [e for i, e in enumerate(report.entries) if i not in replaced] + back
+    report.changes = [c for c in report.changes if c.start_ms not in times] + [
+        CleanChange("keep", e.start_ms, e.end_ms, e.text, e.text, f"{DOUBT}: suýt bị mất, đã giữ lại câu đọc rõ") for e in back
+    ]
+    report.removed_count = sum(c.action == "removed" for c in report.changes)
+    report.edited_count = sum(c.action == "edited" for c in report.changes)
+    report.warnings.append(f"Đã giữ lại {rescued} câu đọc rõ suýt bị mất khi lọc.")
+    _put_in_order(report)
+    return report
+
+
+def _span(starts: list[int], at: int) -> tuple[int, int]:
+    """Indexes of the few entries that start last at or before `at`."""
+    stop = bisect_right(starts, at)
+    return max(0, stop - 3), stop
+
+
+def _represents(result: str, line: str) -> bool:
+    if same_line(result, line):
+        return True
+    # One sub-line may be left of two (the other one was a watermark)
+    return any(same_line(part, sub) for part in result.splitlines() for sub in line.splitlines())
+
+
+def restore_change(report: CleanReport, change: CleanChange) -> bool:
+    """Undo one removal or merge of the report: the lines come back exactly as they were."""
+    if change.action not in ("removed", "merged") or not change.sources:
+        return False
+    if change.action == "merged":
+        report.entries = [e for e in report.entries if e.start_ms != change.start_ms]
+        report.merged_count -= len(change.sources) - 1
+    else:
+        report.removed_count -= 1
+    # An AI answer about the joined line no longer has a line that it belongs to
+    report.changes = [c for c in report.changes if c is not change and c.start_ms != change.start_ms]
+    for line in change.sources:
+        report.entries.append(_copy(line))
+        report.changes.append(CleanChange("keep", line.start_ms, line.end_ms, line.text, line.text, f"{DOUBT}: bạn đã giữ lại"))
+    _put_in_order(report)
+    return True
 
 
 def _pick_cleaner_entry(entry_a: SubtitleEntry, entry_b: SubtitleEntry) -> SubtitleEntry:
@@ -343,7 +475,7 @@ def clean_subtitles_offline(
     edited_count = 0
 
     # Stage 1–3: Per-entry watermark stripping, short-noise dropping, and surface noise cleanup
-    stage1_entries: list[tuple[SubtitleEntry, str, str]] = []  # (cleaned_entry, original_text, suspect_note)
+    stage1_entries: list[tuple[SubtitleEntry, SubtitleEntry, str]] = []  # (cleaned entry, original, suspect note)
 
     for item in entries:
         orig_text = item.text
@@ -357,17 +489,17 @@ def clean_subtitles_offline(
             if not text and orig_text.strip():
                 removed_count += 1
                 changes.append(
-                    CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", "Watermark")
+                    CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", WATERMARK_REASON, [_copy(item)])
                 )
                 continue
 
         if opts.remove_gibberish and not opts.preserve_gibberish_for_vision:
             score = vietnamese_cleanliness_score(text)
-            if score < opts.min_cleanliness_score:
+            if score < opts.min_cleanliness_score and not read_clearly(text, item.confidence):
                 if opts.min_preserve_gibberish_ms > 0 and duration_ms >= opts.min_preserve_gibberish_ms:
                     # Recall-first safety: keep >=250ms noisy OCR cues (e.g. '/x', 'n:') so Hybrid Vision
                     # or the user can inspect the original crop instead of losing a real dialogue timestamp!
-                    suspect_note = f"Nghi ngờ lỗi OCR (điểm sạch {score:.0%}, giữ mốc {duration_ms}ms)"
+                    suspect_note = f"{DOUBT} lỗi OCR (điểm sạch {score:.0%}, giữ mốc {duration_ms}ms)"
                 else:
                     removed_count += 1
                     changes.append(
@@ -378,6 +510,7 @@ def clean_subtitles_offline(
                             orig_text,
                             "",
                             f"Rác OCR ngắn {duration_ms}ms (điểm sạch {score:.0%})",
+                            [_copy(item)],
                         )
                     )
                     continue
@@ -386,11 +519,13 @@ def clean_subtitles_offline(
             cleaned_tmp = clean_surface_noise(text)
             if not cleaned_tmp:
                 if opts.min_preserve_gibberish_ms > 0 and duration_ms >= opts.min_preserve_gibberish_ms:
-                    suspect_note = f"Nghi ngờ lỗi OCR (ký tự nhiễu, giữ mốc {duration_ms}ms)"
+                    suspect_note = f"{DOUBT} lỗi OCR (ký tự nhiễu, giữ mốc {duration_ms}ms)"
                 else:
                     removed_count += 1
                     changes.append(
-                        CleanChange("removed", item.start_ms, item.end_ms, orig_text, "", "Rỗng sau khi dọn ký tự")
+                        CleanChange(
+                            "removed", item.start_ms, item.end_ms, orig_text, "", "Rỗng sau khi dọn ký tự", [_copy(item)]
+                        )
                     )
                     continue
             else:
@@ -408,21 +543,16 @@ def clean_subtitles_offline(
             confidence=item.confidence,
             crop_jpeg=item.crop_jpeg,
         )
-        stage1_entries.append((cleaned_entry, orig_text, suspect_note))
+        stage1_entries.append((cleaned_entry, item, suspect_note))
 
-    # Stage 4: Accent-insensitive duplicate merging across consecutive cues
+    # Stage 4: join the pieces of a line that the scanner cut in two
     final_entries: list[SubtitleEntry] = []
     # Track merged original lines and suspect notes for clean UI diff reporting
-    group_originals: list[list[str]] = []
+    group_originals: list[list[SubtitleEntry]] = []
     group_suspects: list[str] = []
 
     for cur_entry, cur_orig, cur_suspect in stage1_entries:
-        if (
-            opts.merge_duplicates
-            and final_entries
-            and (cur_entry.start_ms - final_entries[-1].end_ms) <= opts.max_merge_gap_ms
-            and _are_fuzzy_duplicates(final_entries[-1].text, cur_entry.text, opts.merge_similarity)
-        ):
+        if opts.merge_duplicates and final_entries and _is_piece_of(final_entries[-1], cur_entry, opts):
             prev = final_entries[-1]
             winner = _pick_cleaner_entry(prev, cur_entry)
             prev.end_ms = max(prev.end_ms, cur_entry.end_ms)
@@ -455,19 +585,20 @@ def clean_subtitles_offline(
                     action="merged",
                     start_ms=entry.start_ms,
                     end_ms=entry.end_ms,
-                    before_text="  |  ".join(orig_list),
+                    before_text="  |  ".join(o.text for o in orig_list),
                     after_text=entry.text,
                     reason=f"Gộp {len(orig_list)} dòng trùng",
+                    sources=[_copy(o) for o in orig_list],
                 )
             )
-        elif orig_list[0] != entry.text:
+        elif orig_list[0].text != entry.text:
             edited_count += 1
             changes.append(
                 CleanChange(
                     action="edited",
                     start_ms=entry.start_ms,
                     end_ms=entry.end_ms,
-                    before_text=orig_list[0],
+                    before_text=orig_list[0].text,
                     after_text=entry.text,
                     reason="Dọn nhiễu / Watermark",
                 )

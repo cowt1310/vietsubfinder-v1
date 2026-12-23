@@ -405,6 +405,11 @@ class MainWindow(QMainWindow):
 
         self.chk_use_gpu = QCheckBox("Tăng tốc GPU (DirectML)")
         self.chk_use_gpu.setChecked(True)
+        self.chk_use_gpu.setToolTip(
+            "Card đồ họa lo phần tìm vị trí chữ trong ảnh (phần nặng nhất khi nhận diện).\n"
+            "Giải mã video, so từng khung hình và đọc chữ tiếng Việt vẫn chạy bằng CPU,\n"
+            "nên khi quét CPU vẫn lên cao. Muốn CPU nhẹ hơn: tích ô \"Nhường máy cho việc khác\"."
+        )
 
         self.chk_kmeans = QCheckBox("Lọc nền K-Means (Nền rối)")
         self.chk_kmeans.setChecked(False)
@@ -438,6 +443,15 @@ class MainWindow(QMainWindow):
         )
         self.chk_original_rules.toggled.connect(self.chk_any_alignment.setEnabled)
         checks_grid.addWidget(self.chk_any_alignment, 2, 1)
+
+        self.chk_share_cpu = QCheckBox("Nhường máy cho việc khác")
+        self.chk_share_cpu.setChecked(False)
+        self.chk_share_cpu.setToolTip(
+            "Tích khi vừa quét vừa chơi game hoặc làm việc khác: chỉ dùng khoảng 50% CPU, máy mát hơn, quét lâu hơn.\n"
+            "Để trống: quét nhanh nhất. Chương trình khác vẫn luôn được ưu tiên trước. Kết quả hai cách như nhau.\n"
+            "Chỉ có tác dụng khi dò sub theo luật bản gốc."
+        )
+        checks_grid.addWidget(self.chk_share_cpu, 2, 0)
         # Measured on Vietnamese films only, so other languages start with the old detector
         self.combo_lang.currentIndexChanged.connect(
             lambda _: self.chk_original_rules.setChecked(self.combo_lang.currentData() == "vi")
@@ -617,6 +631,7 @@ class MainWindow(QMainWindow):
             self.chk_save_imgs,
             self.chk_original_rules,
             self.chk_any_alignment,
+            self.chk_share_cpu,
             self.btn_start,
             self.btn_stop,
             self.btn_clean_subs,
@@ -826,6 +841,7 @@ class MainWindow(QMainWindow):
             use_kmeans_filter=self.chk_kmeans.isChecked(),
             min_ocr_confidence=float(self.spin_conf.value()),
             prefer_gpu=self.chk_use_gpu.isChecked(),
+            share_cpu=self.chk_share_cpu.isChecked(),
             save_images_dir=save_imgs_dir,
             detector="original" if self.chk_original_rules.isChecked() else "default",
             text_alignment="any" if self.chk_any_alignment.isChecked() else "center",

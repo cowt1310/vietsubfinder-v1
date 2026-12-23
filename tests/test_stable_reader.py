@@ -4,6 +4,7 @@ import warnings
 
 import cv2
 import numpy as np
+import pytest
 
 from vsf_core.stable_reader import (
     DOUBTFUL_CONFIDENCE,
@@ -14,12 +15,14 @@ from vsf_core.stable_reader import (
     clean_line,
     decide_line,
     is_foreign_line,
+    is_ghost,
     is_overlay,
     join_lines,
     keep_bright,
     merge_lines,
     reconcile,
     remove_border_background,
+    rows_of_letters,
     trim_sides,
 )
 from vsf_core.vi_recognizer import prepare_hardsub_line_rgb
@@ -280,3 +283,291 @@ def test_white_letters_on_strong_blue_are_cleaned_without_a_warning():
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert clean_line(picture, (10, 10, 90, 50))[20, 35].min() > 200
+
+
+def test_watermark_of_the_last_video_is_forgotten():
+    from vsf_core.ocr_engine import SubtitleOCREngine
+
+    engine = SubtitleOCREngine(language="vi", prefer_gpu=False)
+    engine._stable_reader()._overlays = WATERMARK
+    engine.learn_overlays(None)
+    assert engine._stable_reader()._overlays == []
+
+
+def test_line_in_a_box_much_taller_than_its_text_is_read_again_from_a_tighter_box(monkeypatch):
+    reader = StableCueReader.__new__(StableCueReader)
+    picture = np.zeros((200, 1000, 3), np.uint8)
+    tall, tight = (300, 0, 700, 150), (330, 60, 660, 130)
+
+    def find_rows(image, offset, shape):
+        return [tall] if image.shape == picture.shape else [tuple(np.subtract(tight, (300, 0, 300, 0)).tolist())]
+
+    def read_row(box, *_):
+        sure = box == tight
+        return LineRead("Hắn..." if sure else "Hán", 0.99 if sure else 0.9, box), sure
+
+    monkeypatch.setattr(reader, "_find_rows", find_rows)
+    monkeypatch.setattr(reader, "_read_row", read_row)
+    lines = reader._read_images([(picture, 0)], picture, picture, 0.45)
+    assert [(line.text, line.box) for line in lines] == [("Hắn...", tight)]
+
+
+def _reader(rows_of, texts) -> StableCueReader:
+    """A reader whose networks are replaced: rows_of(image) gives boxes, texts maps the top of a box to its text."""
+    reader = StableCueReader.__new__(StableCueReader)
+    reader._overlays = []
+    reader._find_rows = lambda image, offset, shape: rows_of(image)
+
+    def read_row(box, raw, darkest, minimum):
+        text = texts(box)
+        return (LineRead(text, 0.99, box), True) if text else (None, True)
+
+    reader._read_row = read_row
+    return reader
+
+
+def test_upper_line_that_the_region_cuts_off_is_read_from_the_picture_above():
+    region, above = np.zeros((190, 1700, 3), np.uint8), np.zeros((100, 1700, 3), np.uint8)
+    above[70:95, 700:1000] = 255  # something is there
+
+    def rows(image):
+        if image.shape[0] == 190:
+            return [(720, 0, 980, 30), (650, 40, 1050, 105)]
+        return [(700, 62, 1000, 130), (650, 140, 1050, 205)]
+
+    texts = {0: "cut", 40: "lower", 140: "lower", 62: "upper"}
+    reader = _reader(rows, lambda box: texts[box[1]])
+    lines = reader.read(region, region, 0.45, (above, above))
+    assert [line.text for line in lines] == ["upper", "lower"]
+    assert [line.box[1] for line in lines] == [-38, 40]
+
+
+def test_line_above_a_chinese_line_belongs_to_the_subtitle_but_a_sign_on_the_side_does_not():
+    region, above = np.zeros((190, 1700, 3), np.uint8), np.full((100, 1700, 3), 0, np.uint8)
+    above[10:60, 100:1000] = 255
+
+    def rows(image):
+        if image.shape[0] == 190:
+            return [(700, 0, 1000, 60)]
+        return [(100, 20, 420, 80), (660, 25, 1040, 85), (700, 100, 1000, 160)]
+
+    def text(box):
+        return {20: "sign", 25: "Đi thôi"}.get(box[1])  # the row in the region is Chinese
+
+    lines = _reader(rows, text).read(region, region, 0.45, (above, above))
+    assert [line.text for line in lines] == ["Đi thôi"]
+
+
+def test_nothing_above_is_searched_when_it_is_dark():
+    region, above = np.zeros((190, 1700, 3), np.uint8), np.full((100, 1700, 3), 60, np.uint8)
+    seen = []
+
+    def rows(image):
+        seen.append(image.shape[0])
+        return [(650, 40, 1050, 105)]
+
+    _reader(rows, lambda box: "lower").read(region, region, 0.45, (above, above))
+    assert set(seen) == {190}
+
+
+def test_letters_that_the_text_detector_overlooked_are_read_where_they_were_seen():
+    region = np.zeros((190, 1700, 3), np.uint8)
+    letters = np.zeros((127, 1133), np.uint8)
+    letters[70:90, 500:640] = 255  # x 750..960 in the region
+    reader = _reader(lambda image: [(890, 100, 960, 140)], lambda box: "Ồ, ồ..." if box[0] < 760 else "ồ.")
+    assert [line.text for line in reader.read(region, region, 0.45, None, letters)] == ["Ồ, ồ..."]
+    lone = _reader(lambda image: [], lambda box: "Đi" if 95 < box[1] < 110 else None)
+    assert [line.text for line in lone.read(region, region, 0.45, None, letters)] == ["Đi"]
+
+
+def test_upper_line_does_not_push_out_the_line_right_below_it():
+    region, above = np.zeros((190, 1700, 3), np.uint8), np.zeros((100, 1700, 3), np.uint8)
+    above[70:95, 700:1000] = 255
+
+    def rows(image):
+        if image.shape[0] == 190:
+            return [(450, 2, 1250, 105)]  # the text detector took a bit of the upper line with it
+        return [(400, 60, 1300, 141), (450, 130, 1250, 205)]
+
+    texts = {2: "lower", 60: "upper", 130: "lower"}
+    lines = _reader(rows, lambda box: texts[box[1]]).read(region, region, 0.45, (above, above))
+    assert [line.text for line in lines] == ["upper", "lower"]
+
+
+def test_sign_cut_by_the_upper_edge_is_no_part_of_the_line_in_the_middle():
+    region = np.zeros((190, 1700, 3), np.uint8)
+    boxes = {"sign": (146, 0, 401, 66), "line": (671, 99, 1053, 184)}
+    reader = _reader(lambda image: list(boxes.values()), lambda box: next(k for k, b in boxes.items() if b == box))
+    assert [line.text for line in reader.read(region, region, 0.45)] == ["line"]
+    alone = _reader(lambda image: [boxes["sign"]], lambda box: "sign")
+    assert [line.text for line in alone.read(region, region, 0.45)] == ["sign"]
+
+
+def _letters(*rows: tuple[int, int, int, int]) -> np.ndarray:
+    mask = np.zeros((190, 1700), np.uint8)
+    for x1, y1, x2, y2 in rows:
+        mask[y1:y2, x1:x2] = 255
+    return mask
+
+
+def test_rows_of_letters_that_read_well_need_no_search_for_text():
+    region = np.zeros((190, 1700, 3), np.uint8)
+    searches = []
+
+    def rows(image):
+        searches.append(image.shape)
+        return []
+
+    reader = _reader(rows, lambda box: "dòng trên" if box[1] < 90 else "dòng dưới")
+    lines = reader.read(region, region, 0.45, None, _letters((600, 40, 1100, 80), (650, 110, 1050, 150)))
+    assert [line.text for line in lines] == ["dòng trên", "dòng dưới"]
+    assert not searches
+
+
+def test_rows_of_letters_that_do_not_read_well_are_searched_for_text():
+    region = np.zeros((190, 1700, 3), np.uint8)
+    reader = _reader(lambda image: [(640, 100, 1060, 160)], lambda box: "right" if box[1] == 100 else "")
+    lines = reader.read(region, region, 0.45, None, _letters((650, 110, 1050, 150)))
+    assert [line.text for line in lines] == ["right"]
+
+
+def test_line_close_to_the_upper_edge_is_still_looked_for_above_the_region():
+    region, above = np.zeros((190, 1700, 3), np.uint8), np.zeros((100, 1700, 3), np.uint8)
+    above[40:80, 650:1050] = 255
+    searches = []
+
+    def rows(image):
+        searches.append(image.shape[0])
+        return [(650, 35, 1050, 85), (650, 105, 1050, 155)] if image.shape[0] == 290 else []
+
+    reader = _reader(rows, lambda box: "dòng trên" if box[1] == 35 else "dòng dưới")
+    near = reader.read(region, region, 0.45, (above, above), _letters((650, 10, 1050, 50)))
+    assert [line.text for line in near] == ["dòng trên", "dòng dưới"]
+    searches.clear()
+    far = reader.read(region, region, 0.45, (above, above), _letters((650, 110, 1050, 150)))
+    assert [line.text for line in far] == ["dòng dưới"]
+    assert not searches
+
+
+def test_chinese_row_does_not_call_for_a_search():
+    region = np.zeros((190, 1700, 3), np.uint8)
+    searches = []
+
+    def rows(image):
+        searches.append(image.shape)
+        return []
+
+    reader = _reader(rows, lambda box: "Đi thôi" if box[1] < 90 else "")  # an empty row stands for a foreign one
+    lines = reader.read(region, region, 0.45, None, _letters((600, 40, 1100, 80), (650, 110, 1050, 150)))
+    assert [line.text for line in lines] == ["Đi thôi"]
+    assert not searches
+
+
+def test_two_rows_that_touch_are_told_apart_but_accents_stay_with_their_letters():
+    mask = _letters((600, 40, 1100, 76), (650, 90, 1050, 126))
+    mask[76:90, 700:706] = 255  # a long "y" reaches the row below
+    mask[30:37, 610:620] = 255  # a dot above
+    boxes = rows_of_letters(mask, (190, 1700, 3))
+    assert len(boxes) == 2
+    assert boxes[0][1] <= 30 and 76 <= boxes[0][3] <= 92
+    assert 78 <= boxes[1][1] <= 90 and boxes[1][3] >= 126
+
+
+def test_row_with_more_bright_strokes_beside_it_is_searched_for_text():
+    """The mask holds only a piece of the line."""
+    region = np.zeros((190, 1700, 3), np.uint8)
+    region[110:150, 500:1200:12] = 255
+    reader = _reader(lambda image: [(490, 100, 1210, 160)], lambda box: "một mẩu" if box[0] > 700 else "cả dòng")
+    lines = reader.read(region, region, 0.45, None, _letters((900, 110, 1050, 150)))
+    assert [line.text for line in lines] == ["cả dòng"]
+
+
+def test_row_with_a_word_that_does_not_exist_is_searched_for_text():
+    region = np.zeros((190, 1700, 3), np.uint8)
+    reader = _reader(lambda image: [(640, 95, 1060, 160)], lambda box: "tranh đấu giữa" if box[1] == 95 else "tranh đấuiữa")
+    lines = reader.read(region, region, 0.45, None, _letters((650, 110, 1050, 150)))
+    assert [line.text for line in lines] == ["tranh đấu giữa"]
+
+
+def test_dim_pixels_fade_out_and_bright_ones_stay():
+    rng = np.random.default_rng(5)
+    for low in (0, 120, 180):
+        picture = rng.integers(low, 256, (60, 300, 3), dtype=np.uint8)
+        share = np.clip((picture.max(axis=2).astype(np.float32) - 120.0) / 60.0, 0.0, 1.0)
+        assert np.array_equal(keep_bright(picture), np.rint(picture * share[:, :, None]).astype(np.uint8))
+    dark = np.full((60, 300, 3), 150, np.uint8)
+    assert keep_bright(dark) is dark
+
+
+def _text_on(background: tuple[int, int, int], text: tuple[int, int, int], outline=None) -> np.ndarray:
+    picture = np.full((80, 500, 3), background, np.uint8)
+    for color, width in ((outline, 14), (text, 5)):
+        if color is not None:
+            cv2.putText(picture, "Hello you", (40, 58), cv2.FONT_HERSHEY_SIMPLEX, 1.6, color, width)
+    return picture
+
+
+def test_text_that_only_the_darkest_picture_shows_is_a_ghost():
+    """One frame of the next subtitle got into the span of a scene: its outline is there, its letters are the scene."""
+    box = (0, 0, 500, 80)
+    scene, navy = (30, 20, 170), (90, 10, 10)
+    assert is_ghost(np.full((80, 500, 3), scene, np.uint8), _text_on((15, 10, 60), scene, navy), box)
+    shown = _text_on((60, 60, 60), (255, 255, 255), navy)
+    assert not is_ghost(shown, _text_on((10, 10, 10), (240, 240, 240), navy), box)
+    # A span with a frame without the text: only the raw picture is good
+    assert not is_ghost(shown, _text_on((40, 40, 40), (110, 110, 110), navy), box)
+    dark_letters = _text_on((230, 230, 230), (20, 20, 20))
+    assert not is_ghost(cv2.bitwise_not(dark_letters), cv2.bitwise_not(dark_letters), box)
+    letters_on_light = _text_on((200, 200, 200), (90, 90, 90))
+    assert not is_ghost(letters_on_light, cv2.subtract(letters_on_light, np.full_like(letters_on_light, 10)), box)
+
+
+def test_line_that_left_before_the_end_of_its_span_is_read_from_the_single_frame():
+    """Every pixel of its letters is dark in some frame, so the darkest picture has lost them."""
+    raw, darkest = np.full((190, 1700, 3), 90, np.uint8), np.full((190, 1700, 3), 40, np.uint8)
+    reader = StableCueReader.__new__(StableCueReader)
+    reader._find_rows = lambda image, offset, shape: [(700, 60, 900, 120)] if image.max() == 90 else []
+
+    def read_row(box, frame, picture, minimum):
+        return (LineRead("Phá!", 0.99, box), True) if picture is raw else (None, False)
+
+    reader._read_row = read_row
+    assert [line.text for line in reader._read_bright_text(raw, darkest, 0.45)] == ["Phá!"]
+
+
+@pytest.mark.parametrize("confidence, expected", [(0.5, ["Lão phu"]), (0.99, ["Ồ", "Lão phu"])])
+def test_doubtful_letter_above_a_real_line_is_left_out(confidence, expected):
+    """A glint in the row above passed for a stroke of a letter."""
+    region, letters = np.zeros((190, 1700, 3), np.uint8), np.zeros((190, 1700), np.uint8)
+    letters[10:50, 840:880] = letters[80:120, 640:1080] = 255
+    reader = _reader(lambda image: [], lambda box: "")
+
+    def read_row(box, raw, darkest, minimum):
+        text, sure = ("Ồ", confidence) if box[1] < 60 else ("Lão phu", 0.99)
+        return LineRead(text, sure, box), sure > 0.9
+
+    reader._read_row = read_row
+    assert [line.text for line in reader.read(region, region, 0.45, letters=letters)] == expected
+
+
+@pytest.mark.parametrize(
+    "cross, readings, text, reads",
+    [
+        (LineRead("x7", 0.4), [LineRead("..ơ", 0.3), LineRead("đ,,", 0.5)], None, 2),  # nothing to be read here
+        (LineRead("Lão phu", 0.7), [LineRead("Lão phu", 0.6), LineRead("Lão phu", 0.6)], "Lão phu", 5),
+        (LineRead("x7", 0.4), [LineRead("..ơ", 0.3), LineRead("Lão phu", 0.95)], "Lão phu", 8),
+        (LineRead("Lão phu ta", 0.9), [LineRead("..ơ", 0.3), LineRead("đ,,", 0.5)], "Lão phu ta", 8),
+    ],
+)
+def test_row_that_neither_recognizer_can_read_is_given_up_early(cross, readings, text, reads):
+    asked = []
+    reader = StableCueReader.__new__(StableCueReader)
+    reader._overlays = []
+    reader._cross_read = lambda strip: cross
+    reader._vietnamese_read = lambda image: asked.append(image) or readings[min(len(asked), len(readings)) - 1]
+    reader._respell = lambda clean, other, text, used: text
+    picture = np.zeros((100, 400, 3), np.uint8)
+    cv2.putText(picture, "Lao phu", (120, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255), 3)
+    line, _ = reader._read_row((100, 20, 300, 75), picture, picture, 0.45)
+    assert (line and line.text) == text
+    assert len(asked) == reads

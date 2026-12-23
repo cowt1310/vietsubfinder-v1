@@ -4,9 +4,9 @@ Decides between spellings that look almost the same to the Vietnamese recognizer
 AsterNet picks the best letter for every column of the picture on its own. With small or blurred
 accents that gives syllables that do not exist ("khộng", "Ghắc") or do not fit ("cô đãng nhớ ai")
 although the right spelling was nearly as likely. Here every word is weighed again against its
-look-alikes: the probability that the recognizer gives to the whole word, averaged over all readings
-of the line, plus how well the syllable follows the one before it. Usual words win only where the
-picture leaves it open.
+look-alikes: the probability that the recognizer gives to the whole word in most readings of the
+line, what another recognizer saw (vi_witness), and how well the syllable follows the one before it.
+Usual words win only where the picture leaves it open.
 """
 
 from __future__ import annotations
@@ -20,13 +20,19 @@ import unicodedata
 import numpy as np
 
 from vsf_core.vi_context import START, log_frequency, log_prob
+from vsf_core.vi_marks import Marks, count_marks, fits
 from vsf_core.vi_syllables import LOG_FREQUENCY
+from vsf_core.vi_witness import heard_letters, support
 
 WEIGHT = 0.45  # of the language against the picture
+WEIGHT_OF_COUNTED = 0.25  # the same for a word whose marks were counted: it was easy to see
+WITNESS = 0.5  # of the letters that the multilingual recognizer reports against the picture
 NAME_WEIGHT = 0.1  # the same for names, which seldom are the most usual word
+DISAGREES = -2.0  # support of the other recognizer below which a certain word is looked at again
 CERTAIN = -0.01  # mean log probability from which a word needs no second look
 GAP = 0.003  # probability of a space from which two letters may belong to different words
 HOPELESS = 12.0  # a spelling this much less likely in the picture is not considered
+WRONG_MARKS = 8.0  # taken off a spelling that has more or fewer marks above it than the picture
 _LETTERS = "abcdeghiklmnopqrstuvxy"
 _WORD = re.compile(r"(\W*)(\w+)(\W*)")
 _MARKS = "\"'“”‘’([{-–.,!?:;…"
@@ -163,23 +169,35 @@ class Speller:
                     return parts
         return [word]
 
-    def respell(self, text: str, runs: list[tuple[str, np.ndarray]]) -> str:
-        """`text` with doubtful words replaced; runs: (greedy text, log probabilities) of readings of this line."""
+    def respell(
+        self, text: str, runs: list[tuple[str, np.ndarray]], line: np.ndarray | None = None, other: str = ""
+    ) -> str:
+        """
+        `text` with doubtful words replaced.
+
+        runs: (greedy text, log probabilities) of readings of this line; line: its cleaned picture;
+        other: what the multilingual recognizer reads.
+        """
         readings = [log_probs for read, log_probs in runs if _plain(read)[:1]]
         words = self._with_missing_spaces(text.split(), readings)
         usable = [pieces for log_probs in readings if (pieces := self._cut(log_probs, words)) is not None]
         if not usable:
             return " ".join(words)
-        options = [self._options(word, [run[i] for run in usable]) for i, word in enumerate(words)]
+        marks = [None] * len(words) if line is None else count_marks(line, words)
+        others = unicodedata.normalize("NFC", other).split()
+        if len(others) != len(words):
+            others = [""] * len(words)
+        options = [self._options(word, [r[i] for r in usable], marks[i], others[i]) for i, word in enumerate(words)]
         names = _names(words)
         # Most likely sequence: for every possible last syllable the best way to get there
         paths: dict[str, tuple[float, list[str]]] = {START: (0.0, [])}
-        for choices, is_name in zip(options, names):
+        for choices, is_name, seen in zip(options, names, marks):
+            weight = WEIGHT if seen is None else WEIGHT_OF_COUNTED
             reached: dict[str, tuple[float, list[str]]] = {}
             for spelling, syllable, look in choices:
                 score, path = max(
                     (
-                        (before + look + _language(previous, syllable, is_name), path)
+                        (before + look + _language(previous, syllable, is_name, weight), path)
                         for previous, (before, path) in paths.items()
                     ),
                     key=lambda p: p[0],
@@ -190,32 +208,49 @@ class Speller:
             paths = reached
         return " ".join(max(paths.values(), key=lambda p: p[0])[1])
 
-    def _options(self, word: str, pieces: list[np.ndarray]) -> list[tuple[str, str, float]]:
-        """Possible spellings of a word: (as written, bare syllable or "", log probability in the picture)."""
+    def _options(
+        self, word: str, pieces: list[np.ndarray], marks: Marks | None, other: str
+    ) -> list[tuple[str, str, float]]:
+        """
+        Possible spellings of a word: (as written, bare syllable or "", log probability in the picture).
+
+        other: the word as the multilingual recognizer has it, "" if unknown.
+        """
         parts = _WORD.fullmatch(word)
         if parts is None or not parts[2].isalpha() or any(c not in self._ids for c in word):
             return [(word, "", 0.0)]
         before, core, after = parts.groups()
+        other = other.strip(_MARKS).lower()
+        heard = heard_letters(core.lower(), other) if other else []
+        usual = support(core.lower(), heard)
 
         def seen(candidate: str) -> float:
             ids = [self._ids[c] for c in before + candidate + after]
-            return sum(max(ctc_log_prob(p, ids), -40.0) for p in pieces) / len(pieces)
+            look = float(np.median([max(ctc_log_prob(p, ids), -40.0) for p in pieces]))
+            if marks is not None and not fits(candidate, marks):
+                look -= WRONG_MARKS
+            if len(heard) == len(candidate):
+                look += WITNESS * (support(candidate.lower(), heard) - usual)
+            return look
 
         look = seen(core)
         options = [(word, core.lower(), look)]
-        if look > CERTAIN:
+        if look > CERTAIN and usual > DISAGREES:
             return options
-        for syllable in _look_alikes(core.lower()):
-            other = syllable
+        candidates = _look_alikes(core.lower())
+        if other in LOG_FREQUENCY and len(other) == len(core) and other not in candidates and other != core.lower():
+            candidates = (*candidates, other)
+        for syllable in candidates:
+            written = syllable
             if core.isupper() and len(core) > 1:
-                other = syllable.upper()
+                written = syllable.upper()
             elif core[0].isupper() and not (core[0] == "I" and syllable[0] == "l"):  # I and l look the same
-                other = syllable[0].upper() + syllable[1:]
-            if any(c not in self._ids for c in other):
+                written = syllable[0].upper() + syllable[1:]
+            if any(c not in self._ids for c in written):
                 continue
-            score = seen(other)
+            score = seen(written)
             if score > look - HOPELESS:
-                options.append((before + other + after, syllable, score))
+                options.append((before + written + after, syllable, score))
         return options
 
 
@@ -232,7 +267,7 @@ def _names(words: list[str]) -> list[bool]:
     return names
 
 
-def _language(previous: str, syllable: str, is_name: bool) -> float:
+def _language(previous: str, syllable: str, is_name: bool, weight: float) -> float:
     if not syllable:
         return 0.0
-    return NAME_WEIGHT * log_frequency(syllable) if is_name else WEIGHT * log_prob(previous, syllable)
+    return NAME_WEIGHT * log_frequency(syllable) if is_name else weight * log_prob(previous, syllable)

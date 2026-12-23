@@ -9,7 +9,7 @@ from vsf_core.vi_context import log_prob
 from vsf_core.vi_spelling import Speller, ctc_log_prob
 from vsf_core.vi_syllables import LOG_FREQUENCY
 
-CHARS = ["<blank>", " ", *"abcdeghiklmnopqrstuvxyđàáảãạâấầăắèéẹêếìíịòóôốồộơớờùúưứừụẳễẽỗệửểCGHKNTI.,!?"]
+CHARS = ["<blank>", " ", *"abcdeghiklmnopqrstuvxyđàáảãạâấầăắèéẹêếìíịòóôốồộơớờùúưứừụẳễẽỗệửểỉũCGHKMNTI.,!?"]
 
 
 def _seen(
@@ -129,3 +129,45 @@ def test_dictionary_words_count_even_where_wikipedia_has_no_example():
 
 def test_more_usual_word_does_not_overrule_a_clear_picture(speller):
     assert speller.respell("ông đâu", [("ông đâu", _seen("ông đâu", {5: ("ầ", 0.03)}))]) == "ông đâu"
+
+
+def _picture(text: str, marks: list[tuple[int, int]]) -> np.ndarray:
+    """Every letter is a bar; marks: (position in the text, how many dots above that letter)."""
+    line = np.zeros((60, 24 * len(text) + 20, 3), np.uint8)
+    for i, char in enumerate(text):
+        if char != " ":
+            line[25:50, 12 + 20 * i : 20 + 20 * i] = 255
+    for i, count in marks:
+        for k in range(count):
+            line[14 - 8 * k : 19 - 8 * k, 13 + 20 * i : 19 + 20 * i] = 255
+    return line
+
+
+def test_marks_in_the_picture_overrule_a_reading_that_seems_certain(speller):
+    text = "Người có hiểu không"
+    runs = [(text, _seen(text, {3: ("ơ", 0.005)}))]
+    others = [(7, 1), (10, 1), (11, 2), (16, 1)]
+    assert speller.respell(text, runs) == text
+    assert speller.respell(text, runs, _picture(text, [(3, 1), (4, 1), *others])) == text
+    assert speller.respell(text, runs, _picture(text, [(4, 1), *others])) == "Ngươi có hiểu không"
+
+
+def test_marks_cannot_bring_in_a_spelling_the_recognizer_does_not_see_at_all(speller):
+    text = "Người có hiểu không"
+    others = [(7, 1), (10, 1), (11, 2), (16, 1)]
+    assert speller.respell(text, [(text, _seen(text))], _picture(text, [(4, 1), *others])) == text
+
+
+def test_multilingual_reading_decides_between_accents_that_it_knows(speller):
+    text = "năm nào cũng chính chiến"
+    runs = [(text, _seen(text, {15: ("i", 0.15)}))]
+    assert speller.respell(text, runs) == text
+    assert speller.respell(text, runs, other="năm nào cũng chinh chin") == "năm nào cũng chinh chiến"
+    assert speller.respell(text, runs, other="năm nào cũng") == text  # nobody knows which word is which
+
+
+def test_one_blurred_reading_of_many_does_not_change_a_word(speller):
+    text = "Thảo Mộc Chi Công"
+    blurred = "Thảo Mộc Chỉ Công"
+    runs = [(text, _seen(text, {11: ("ỉ", 0.2)}))] * 4 + [(blurred, _seen(blurred))]
+    assert speller.respell(text, runs) == text

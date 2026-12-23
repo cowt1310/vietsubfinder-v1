@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from functools import partial
 import re
 import threading
 import unicodedata
@@ -33,6 +34,7 @@ DETECT_MAX_SIDE = 1280
 AGREE = 0.6  # share of equal letters from which two readings are the same line
 # Subtitles are drawn at (nearly) full brightness in some colour, translucent watermarks are not
 FAINT = 170
+CLUELESS = 0.8  # confidence below which readings that contradict each other mean that there is no text
 DOUBTFUL_CONFIDENCE = 0.5  # shown as "needs review" in the table
 _END_MARKS = re.compile(r"[\s.,:;!?…]*$")
 FAINT_CONFIDENCE = 0.46  # readable, but dim like a watermark
@@ -63,11 +65,15 @@ def remove_border_background(bgr: np.ndarray) -> np.ndarray:
 
 def keep_bright(bgr: np.ndarray) -> np.ndarray:
     """Fade out everything dimmer than a subtitle, so that a watermark on the same row cannot mix with it."""
-    value = bgr.max(axis=2)
-    if np.percentile(value, 99.5) < 200:  # nothing here is as bright as a normal subtitle
+    value = cv2.max(cv2.max(bgr[:, :, 0], bgr[:, :, 1]), bgr[:, :, 2])
+    if np.count_nonzero(value >= 200) < 0.005 * value.size:  # nothing here is as bright as a normal subtitle
         return bgr
-    ramp = np.clip((np.arange(256, dtype=np.float32) - 120.0) / 60.0, 0.0, 1.0)
-    return np.rint(bgr * ramp[value][:, :, None]).astype(np.uint8)
+    out = bgr.copy()
+    out[value <= 120] = 0
+    between = (value > 120) & (value < 180)
+    share = (value[between].astype(np.float32) - 120.0) / 60.0
+    out[between] = np.rint(bgr[between] * share[:, None]).astype(np.uint8)
+    return out
 
 
 def clean_line(picture: np.ndarray, box: Box) -> np.ndarray:
@@ -125,6 +131,45 @@ def _variations(line: np.ndarray) -> list[np.ndarray]:
         return cv2.copyMakeBorder(image, top, bottom, 0, 0, cv2.BORDER_CONSTANT)
 
     return [framed(line, pad, 0), framed(line, 0, pad), narrow(0.94), narrow(0.88), framed(narrow(0.88), pad, pad)]
+
+
+def _single_rows(ink: np.ndarray, top: int, bottom: int) -> list[tuple[int, int]]:
+    """Split two rows that touch: hardly anything is between them, while the middle of one row is full of letters."""
+    height = bottom - top
+    first, last = top + round(0.3 * height), top + round(0.7 * height)
+    if not top < first < last < bottom:
+        return [(top, bottom)]
+    low = ink[first:last].min()
+    if low > 0.1 * min(ink[top:first].max(), ink[last:bottom].max()):
+        return [(top, bottom)]
+    middle = first + int(np.flatnonzero(ink[first:last] == low).mean())
+    return [(top, middle), (middle, bottom)]
+
+
+def rows_of_letters(letters: np.ndarray, shape: tuple[int, ...]) -> list[Box]:
+    """Boxes around the rows of a letter mask, in the coordinates of a picture with this shape."""
+    height, width = letters.shape
+    across, down = shape[1] / width, shape[0] / height
+    ink = np.count_nonzero(letters, axis=1)
+    filled = ink > 0
+    # Accents stand a few pixels above and below their letters
+    joined = cv2.morphologyEx(
+        filled.astype(np.uint8).reshape(-1, 1), cv2.MORPH_CLOSE, np.ones((2 * round(0.02 * height) + 1, 1), np.uint8)
+    )
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], joined.ravel(), [0]])))
+    boxes = []
+    rows = [part for a, b in zip(edges[::2], edges[1::2]) for part in _single_rows(ink, int(a), int(b))]
+    for (top, bottom), (_, above), (below, _) in zip(rows, [(0, 0), *rows], [*rows[1:], (height, height)]):
+        columns = np.flatnonzero(letters[top:bottom].any(axis=0))
+        pad = 0.25 * (bottom - top)
+        if (bottom - top) * down < 10:
+            continue
+        # Room for an ellipsis, whose dots are too small to be taken for letters
+        side = 0.6 * (bottom - top)
+        x1, x2 = (int(columns[0]) - side) * across, (int(columns[-1]) + 1 + side) * across
+        y1, y2 = max(above, top - pad) * down, min(below, bottom + pad) * down
+        boxes.append((max(0, int(x1)), max(0, int(y1)), min(shape[1], round(x2)), min(shape[0], round(y2))))
+    return boxes
 
 
 def _is_cjk(ch: str) -> bool:
@@ -237,6 +282,17 @@ def _nearly_equal(a: Box, b: Box) -> bool:
     return all(abs(p - q) <= slack for p, q in zip(a, b))
 
 
+def _without_scraps(lines: list[LineRead]) -> list[LineRead]:
+    """Next to a line that is certain, a few doubtful letters are a piece of the scene."""
+    if not any(line.confidence > DOUBTFUL_CONFIDENCE for line in lines):
+        return lines
+    return [
+        k
+        for k in lines
+        if k.confidence > DOUBTFUL_CONFIDENCE or (k.confidence > FAINT_CONFIDENCE and len(letters_of(k.text)) >= 5)
+    ]
+
+
 def merge_lines(lines: list[LineRead]) -> list[LineRead]:
     """Keep the best reading where several cover the same place; top to bottom, left to right."""
     kept: list[LineRead] = []
@@ -252,12 +308,7 @@ def merge_lines(lines: list[LineRead]) -> list[LineRead]:
         ):
             kept.append(line)
     if any(line.confidence > DOUBTFUL_CONFIDENCE for line in kept):
-        kept = [
-            k
-            for k in kept
-            if k.confidence > DOUBTFUL_CONFIDENCE
-            or (k.confidence > FAINT_CONFIDENCE and len(letters_of(k.text)) >= 5)
-        ]
+        kept = _without_scraps(kept)
         # Nobody puts one or two letters on a row of their own next to a real line
         real = [k for k in kept if len(letters_of(k.text)) > 2]
         kept = [
@@ -278,6 +329,17 @@ def join_lines(lines: list[LineRead]) -> tuple[str, float]:
             rows.append([line])
     text = "\n".join(" ".join(p.text for p in sorted(row, key=lambda p: p.box[0])) for row in rows)
     return text, min(line.confidence for line in lines)
+
+
+def _without_cut_signs(lines: list[LineRead], width: int) -> list[LineRead]:
+    """Leave out the end of a sign that hangs into the region from above, far beside a line in the middle."""
+
+    def offset(line: LineRead) -> float:
+        return abs((line.box[0] + line.box[2]) / 2 - width / 2)
+
+    if not any(offset(line) <= 0.1 * width and line.confidence > DOUBTFUL_CONFIDENCE for line in lines):
+        return lines
+    return [line for line in lines if line.box[1] > 2 or offset(line) <= 0.2 * width]
 
 
 def _inside(a: Box, b: Box) -> bool:
@@ -304,6 +366,38 @@ def is_overlay(line: LineRead, box: Box, faint: bool, overlays: list[LineRead]) 
     return False
 
 
+def _goes_on_beside(box: Box, value: np.ndarray) -> bool:
+    """Whether there is something as bright as the letters right beside this box."""
+    x1, y1, x2, y2 = box
+    reach = round(1.2 * (y2 - y1))
+    bright = value[y1:y2] >= max(1.0, 0.8 * float(np.percentile(value[y1:y2, x1:x2], 99)))
+    sides = (bright[:, max(0, x1 - reach) : x1], bright[:, x2 : x2 + reach])
+    return any(side.size > 0 and side.mean() > 0.03 for side in sides)
+
+
+def is_ghost(raw: np.ndarray, darkest: np.ndarray, box: Box) -> bool:
+    """
+    Whether the text in `darkest` is not really there in `raw`, a single frame of the same span.
+
+    A letter stands out from what is around it in both. Marks that the darkest pixels of many frames
+    happen to form, or that come from one frame of the subtitle before or after, do so only in `darkest`.
+    """
+    x1, y1, x2, y2 = box
+    bright = cv2.cvtColor(clean_line(darkest, box), cv2.COLOR_BGR2GRAY)
+    letters = cv2.compare(bright, max(1.0, 0.7 * float(np.percentile(bright, 99.5))), cv2.CMP_GE)
+    near, far = (cv2.dilate(letters, np.ones((n, n), np.uint8)) for n in (3, 7))
+    inside, around = letters > 0, cv2.subtract(far, near) > 0
+    if np.count_nonzero(inside) < 30 or not around.any():
+        return False
+
+    def contrast(picture: np.ndarray) -> float:
+        luma = cv2.cvtColor(picture[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+        return float(np.median(luma[inside])) - float(np.median(luma[around]))
+
+    seen = contrast(darkest)  # negative for dark letters
+    return seen != 0 and contrast(raw) / seen < 0.6
+
+
 class StableCueReader:
     """Finds and reads the Vietnamese lines of one cue. `read` may be called from several threads."""
 
@@ -324,21 +418,123 @@ class StableCueReader:
         self._speller = Speller(self._vietnamese.chars)
         self._overlays: list[LineRead] = []
 
-    def learn_overlays(self, image: np.ndarray) -> None:
-        """Remember the text of static_overlay.static_overlay_image, so that later cues leave it out."""
+    def learn_overlays(self, image: np.ndarray | None) -> None:
+        """Remember the text of static_overlay.StaticOverlay.picture, so that later cues leave it out."""
         self._overlays = []
+        if image is None:
+            return
         for box in self._find_rows(image, 0, image.shape):
             cross = self._cross_read(image[box[1] : box[3], box[0] : box[2]])
             if cross.confidence >= 0.7 and len(letters_of(cross.text)) >= 4:
                 self._overlays.append(LineRead(cross.text, cross.confidence, box))
 
-    def read(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> list[LineRead]:
-        """The Vietnamese lines of a cue, top to bottom; none means that it is no subtitle."""
+    def read(
+        self,
+        raw: np.ndarray,
+        darkest: np.ndarray,
+        min_confidence: float,
+        above: tuple[np.ndarray, np.ndarray] | None = None,
+        letters: np.ndarray | None = None,
+    ) -> list[LineRead]:
+        """
+        The Vietnamese lines of a cue, top to bottom; none means that it is no subtitle.
+
+        `above`: (raw, darkest) of what is right above the region; a line there has a negative y.
+        `letters`: where strokes of letters were seen (any scale); no such place stays unread.
+        """
+        rows = [] if letters is None else rows_of_letters(letters, raw.shape)
+        known = self._read_rows(rows, raw, darkest, min_confidence)
+        lines = known or self._read_region(raw, darkest, min_confidence)
+        if letters is not None and not known:
+            lines = self._read_overlooked(lines, letters, raw, darkest, min_confidence)
+        if known and rows[0][1] > 1.5 * (rows[0][3] - rows[0][1]):
+            above = None  # one more line would still fit into the region
+        if above is not None:
+            lines = self._read_above(lines, raw, darkest, above, min_confidence)
+        return _without_cut_signs(lines, raw.shape[1])
+
+    def _read_rows(
+        self, rows: list[Box], raw: np.ndarray, darkest: np.ndarray, min_confidence: float
+    ) -> list[LineRead] | None:
+        """The lines of these rows when all of them read without a doubt: then the slow search for text is spared."""
+        lines = []
+        value = darkest.max(axis=2)
+        for box in rows:
+            line, certain = self._read_row(box, raw, darkest, min_confidence)
+            if not certain:
+                return None
+            if line is None:
+                continue  # Chinese, or part of a watermark
+            if _goes_on_beside(box, value) or unknown_words(line.text):
+                return None
+            lines.append(line)
+        return lines
+
+    def _read_region(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> list[LineRead]:
         lines = self._read_bright_text(raw, darkest, min_confidence)
         if not any(line.confidence > DOUBTFUL_CONFIDENCE for line in lines):
             negative = cv2.bitwise_not(raw)  # dark letters on a light box
             lines = merge_lines(lines + self._read_images([(negative, 0)], negative, negative, min_confidence))
         return lines
+
+    def _read_overlooked(
+        self, lines: list[LineRead], letters: np.ndarray, raw: np.ndarray, darkest: np.ndarray, min_confidence: float
+    ) -> list[LineRead]:
+        """Read the rows of `letters` that no line covers from end to end: short words escape the text detector."""
+        for box in rows_of_letters(letters, raw.shape):
+            covered = [k for k in lines if _shared(k.box[1], k.box[3], box[1], box[3]) > 0.5]
+            width = sum(max(0, min(k.box[2], box[2]) - max(k.box[0], box[0])) for k in covered)
+            if width >= 0.85 * (box[2] - box[0]):
+                continue
+            line, _ = self._read_row(box, raw, darkest, min_confidence)
+            if line is not None and len(letters_of(line.text)) > sum(len(letters_of(k.text)) for k in covered):
+                lines = sorted([k for k in lines if k not in covered] + [line], key=lambda k: (k.box[1], k.box[0]))
+        return _without_scraps(lines)
+
+    def _read_above(
+        self,
+        lines: list[LineRead],
+        raw: np.ndarray,
+        darkest: np.ndarray,
+        above: tuple[np.ndarray, np.ndarray],
+        min_confidence: float,
+    ) -> list[LineRead]:
+        """
+        Add the lines of the same subtitle that lie above the region or are cut by its edge.
+
+        A subtitle of two or three lines grows upwards, out of a region that fits one line. What stands above
+        belongs to it when it follows closely, has the same height and the same middle or left side.
+        """
+        if np.count_nonzero(above[1].max(axis=2) >= FAINT) < 100:
+            return lines
+        edge, width = above[0].shape[0], raw.shape[1]
+        whole_raw, whole = np.vstack([above[0], raw]), np.vstack([above[1], darkest])
+        rows = self._find_rows(keep_bright(remove_border_background(whole)), 0, whole.shape)
+        central = [r for r in rows if abs(r[0] + r[2] - width) <= 0.2 * width]
+        inside = [r for r in central if r[1] + r[3] >= 2 * edge]
+        cut = [r for r in central if r[1] + r[3] < 2 * edge and r[3] > edge]
+        chain = inside[:1] or cut[-1:]
+        if not chain:
+            return lines
+        for row in sorted(central, key=lambda r: r[3], reverse=True):
+            low, height = chain[-1], row[3] - row[1]
+            if row[1] + row[3] >= low[1] + low[3]:
+                continue
+            aligned = abs(row[0] + row[2] - low[0] - low[2]) <= 2 * height or abs(row[0] - low[0]) <= 0.5 * height
+            if low[1] - row[3] > 0.5 * height or not 0.6 <= height / (low[3] - low[1]) <= 1.6 or not aligned:
+                break
+            chain.append(row)
+        for row in chain:
+            if row[1] >= edge:
+                continue  # lies in the region and has been read there
+            line, _ = self._read_row(row, whole_raw, whole, min_confidence)
+            if line is None:
+                continue
+            x1, y1, x2, y2 = row
+            box = (x1, y1 - edge, x2, y2 - edge)
+            same = [k for k in lines if abs(k.box[1] + k.box[3] - y1 - y2 + 2 * edge) <= 0.8 * (y2 - y1)]
+            lines = [k for k in lines if k not in same] + [LineRead(line.text, line.confidence, box)]
+        return sorted(lines, key=lambda k: (k.box[1] + k.box[3], k.box[0]))
 
     def _read_bright_text(self, raw: np.ndarray, darkest: np.ndarray, min_confidence: float) -> list[LineRead]:
         # The detector can miss the first word in one image and find it in the other
@@ -347,10 +543,11 @@ class StableCueReader:
             [(keep_bright(cleaned), 0), (cleaned, 0), (darkest, 0)], raw, darkest, min_confidence
         )
         left, right = int(0.2 * raw.shape[1]), int(0.8 * raw.shape[1])
-        for search in ((darkest[:, left:right], left), (raw, 0)):
+        # A line that is not in every frame of the span is only whole in the single frame
+        for search, picture in (((darkest[:, left:right], left), darkest), ((raw, 0), raw)):
             if any(line.confidence > DOUBTFUL_CONFIDENCE for line in lines):
                 break
-            lines = merge_lines(lines + self._read_images([search], raw, darkest, min_confidence))
+            lines = merge_lines(lines + self._read_images([search], raw, picture, min_confidence))
         return lines
 
     def _read_images(
@@ -370,7 +567,30 @@ class StableCueReader:
                     settled.append(box)
                 if line is not None:
                     lines.append(line)
+                    tighter = None if certain else self._tighter_box(box, darkest)
+                    if tighter is not None:
+                        seen.append(tighter)
+                        again, certain = self._read_row(tighter, raw, darkest, min_confidence)
+                        if certain:
+                            settled.append(box)
+                        if again is not None:
+                            lines.append(again)
         return merge_lines(lines)
+
+    def _tighter_box(self, box: Box, darkest: np.ndarray) -> Box | None:
+        """
+        The text row inside a box that is much taller, or None.
+
+        A scene that touches the letters can blow up their box. The recognizer scales a line to a fixed
+        height, so in such a box small accents vanish ("Hắn" becomes "Hán").
+        """
+        x1, y1, x2, y2 = box
+        strip = darkest[y1:y2, x1:x2]
+        rows = self._find_rows(strip, 0, strip.shape)
+        if len(rows) != 1 or rows[0][3] - rows[0][1] > 0.75 * (y2 - y1):
+            return None
+        left, top, right, bottom = rows[0]
+        return x1 + left, y1 + top, x1 + right, y1 + bottom
 
     def _read_row(
         self, box: Box, raw: np.ndarray, darkest: np.ndarray, min_confidence: float
@@ -387,23 +607,33 @@ class StableCueReader:
         if is_foreign_line(cross) or is_overlay(cross, box, faint, self._overlays):
             return None, True
 
-        readings = [self._vietnamese_read(image) for image in _variations(trim_sides(clean))]
+        variations = _variations(trim_sides(clean))
+        readings = [self._vietnamese_read(image) for image in variations[:2]]
+        if cross.confidence < CLUELESS and all(
+            r.confidence < CLUELESS and agreement(r.text, cross.text) < 0.5 for r in readings
+        ):
+            return None, False  # a piece of the scene: everyone sees something else in it
+        readings += [self._vietnamese_read(image) for image in variations[2:]]
         if max(agreement(r.text, cross.text) for r in readings) < 0.8:
             others = (strip, raw[y1:y2, x1:x2], cv2.cvtColor(value, cv2.COLOR_GRAY2BGR))
             readings += [self._vietnamese_read(image) for image in others]
-        line = decide_line(readings, cross, min_confidence, faint, self._respell)
+        line = decide_line(readings, cross, min_confidence, faint, partial(self._respell, clean, cross.text))
         if line is None:
             return None, False
         if line.confidence <= DOUBTFUL_CONFIDENCE and is_overlay(line, box, True, self._overlays):
             return None, True  # the other recognizer could not read this piece of the watermark
-        return LineRead(line.text, line.confidence, box), line.confidence >= 0.97
+        certain = line.confidence >= 0.97
+        if not certain and is_ghost(raw, darkest, box):
+            return None, False
+        return LineRead(line.text, line.confidence, box), certain
 
     def _vietnamese_read(self, image: np.ndarray) -> LineRead:
         log_probs = self._vietnamese.log_probs(image)
         return LineRead(*self._vietnamese.decode(log_probs), log_probs=log_probs)
 
-    def _respell(self, text: str, readings: list[LineRead]) -> str:
-        return self._speller.respell(text, [(r.text, r.log_probs) for r in readings if r.log_probs is not None])
+    def _respell(self, clean: np.ndarray, other: str, text: str, readings: list[LineRead]) -> str:
+        runs = [(r.text, r.log_probs) for r in readings if r.log_probs is not None]
+        return self._speller.respell(text, runs, clean, other)
 
     def _cross_read(self, strip: np.ndarray) -> LineRead:
         recognizer = getattr(self._local, "recognizer", None)

@@ -6,7 +6,6 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from difflib import SequenceMatcher
-import os
 from pathlib import Path
 import queue
 import re
@@ -15,17 +14,19 @@ from typing import Callable, Iterator
 import cv2
 import numpy as np
 
+from vsf_core import workload
 from vsf_core.cleaner import strip_vietnamese_accents, vietnamese_cleanliness_score
 from vsf_core.detector import apply_kmeans_text_filter, iter_subtitle_segments
 from vsf_core.models import CandidateSegment, ScanConfig, SubtitleEntry, ms_to_srt_timestamp
 from vsf_core.ocr_engine import SubtitleOCREngine
 from vsf_core.original_detector import iter_original_segments
 from vsf_core.stable_reader import LineRead, join_lines
-from vsf_core.static_overlay import static_overlay_image
+from vsf_core.static_overlay import StaticOverlay, learn_static_overlay
 from vsf_core.subtitle_layout import SubtitleLayout
 from vsf_core.vision_cleaner import encode_crop_jpeg
 
 
+APPEARING_MS = 400  # a line that is drawn from left to right is complete by then
 _NORM_RE = re.compile(r"[\s\W_]+", flags=re.UNICODE)
 
 
@@ -71,6 +72,14 @@ def are_texts_equivalent(text_a: str, text_b: str, threshold: float = 0.85) -> b
     ):
         return False
     return SequenceMatcher(None, na, nb).ratio() >= threshold
+
+
+def _grows_into(entry: SubtitleEntry, text: str) -> bool:
+    """Whether the entry is only the first moment of a line that appears from left to right."""
+    if entry.end_ms - entry.start_ms > APPEARING_MS:
+        return False
+    first, full = (strip_vietnamese_accents(normalize_for_compare(t)) for t in (entry.text, text))
+    return len(first) >= 3 and full.startswith(first)
 
 
 def merge_consecutive_subtitles(
@@ -224,14 +233,19 @@ def _iter_in_background(source: Iterator, stop: threading.Event, maxsize: int = 
 
 
 def _read_in_parallel(
-    engine: SubtitleOCREngine, segments: Iterator[CandidateSegment], video_path: str | Path, config: ScanConfig
+    engine: SubtitleOCREngine,
+    segments: Iterator[CandidateSegment],
+    overlay: Future[StaticOverlay | None],
+    config: ScanConfig,
 ) -> Iterator[tuple[CandidateSegment, tuple[str, float]]]:
     """
     Read cues on several threads, each with single-threaded recognizers; the order stays the same.
-    The permanent watermark is looked up first, while the detector already searches the first cues.
+    `overlay` is known as soon as the first cue arrives.
     """
-    workers = max(1, min(8, (os.cpu_count() or 2) - 1))
-    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vsf-read")
+    workers = workload.worker_count(config.share_cpu)
+    pool = ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="vsf-read", initializer=lambda: workload.lower_thread_priority()
+    )
     waiting: deque[tuple[CandidateSegment, Future[list[LineRead]]]] = deque()
     layout = SubtitleLayout()
 
@@ -239,14 +253,23 @@ def _read_in_parallel(
         seg, job = waiting.popleft()
         return seg, join_lines(layout.select(job.result()))
 
-    overlay = pool.submit(static_overlay_image, video_path, config)
     learned = False
+    cv_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)  # the readers already share the cores among them
     try:
         for seg in segments:
             if not learned:
-                engine.learn_overlays(overlay.result())
+                found = overlay.result()
+                engine.learn_overlays(found.picture if found is not None else None)
                 learned = True
-            job = pool.submit(engine.read_cue, seg.raw_crop_bgr, seg.darkest_crop_bgr, config.min_ocr_confidence)
+            job = pool.submit(
+                engine.read_cue,
+                seg.raw_crop_bgr,
+                seg.darkest_crop_bgr,
+                config.min_ocr_confidence,
+                seg.above_bgr,
+                seg.letters,
+            )
             waiting.append((seg, job))
             while waiting and (waiting[0][1].done() or len(waiting) > 2 * workers):
                 yield oldest()
@@ -254,6 +277,7 @@ def _read_in_parallel(
             yield oldest()
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
+        cv2.setNumThreads(cv_threads)
 
 
 def run_extraction_pipeline(
@@ -301,23 +325,36 @@ def run_extraction_pipeline(
     def detector_should_cancel() -> bool:
         return stop_detector.is_set() or bool(should_cancel and should_cancel())
 
-    read_stable_cues = config.language == "vi" and config.detector == "original"
+    original = config.detector == "original"
+    read_stable_cues = config.language == "vi" and original
     scan_config = config
     if read_stable_cues and save_dir is None:
         scan_config = replace(config, use_kmeans_filter=False)  # the filtered image would only be saved, never read
-    segments = detectors[config.detector](
-        video_path=video_path,
-        config=scan_config,
-        progress_cb=handle_detector_progress,
-        should_cancel=detector_should_cancel,
-    )
-    segments = _iter_in_background(segments, stop_detector)
+    overlay: Future[StaticOverlay | None] = Future()
+
+    def detect() -> Iterator[CandidateSegment]:
+        options = {}
+        if config.detector == "original":  # its scan needs the picture without the permanent watermark
+            overlay.set_result(learn_static_overlay(video_path, config, detector_should_cancel))
+            options["overlay"] = overlay.result()
+        yield from detectors[config.detector](
+            video_path=video_path,
+            config=scan_config,
+            progress_cb=handle_detector_progress,
+            should_cancel=detector_should_cancel,
+            **options,
+        )
+
+    segments = _iter_in_background(detect(), stop_detector)
     reads: Iterator[tuple[CandidateSegment, tuple[str, float] | None]] = ((seg, None) for seg in segments)
     if read_stable_cues:
-        reads = _read_in_parallel(engine, segments, video_path, config)
+        reads = _read_in_parallel(engine, segments, overlay, config)
+    longest_ms = 0  # detector "original": how long the piece whose text the last entry has was on screen
+    unbroken = True  # detector "original": the letters of the last entry have stayed on screen until this segment
     for seg, cue_read in reads:
         if should_cancel and should_cancel():
             break
+        unbroken = unbroken and seg.continues
 
         raw_color = seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
         if config.language == "images_only":
@@ -348,19 +385,33 @@ def run_extraction_pipeline(
             if not text:
                 continue
         crop_jpeg = encode_crop_jpeg(raw_color)
+        shown_ms = seg.end_ms - seg.start_ms
 
         # Live streaming deduplication with previous entry
         if (
             results
             and config.language != "images_only"
-            and (seg.start_ms - results[-1].end_ms) <= config.merge_gap_ms
-            and are_texts_equivalent(results[-1].text, text)
+            # The original rules find the exact frames, so a short gap means that the line was really shown twice
+            and (
+                unbroken and (are_texts_equivalent(results[-1].text, text) or _grows_into(results[-1], text))
+                if original
+                else (seg.start_ms - results[-1].end_ms) <= config.merge_gap_ms
+                and are_texts_equivalent(results[-1].text, text)
+            )
         ):
             last = results[-1]
             last.end_ms = max(last.end_ms, seg.end_ms)
-            if _ocr_quality_score(text, conf, config.language) > _ocr_quality_score(
-                last.text, last.confidence, config.language
-            ):
+            if original:  # a picture made of more frames shows the letters more cleanly
+                better = (not _is_degraded_read(text, conf, config.language), shown_ms) > (
+                    not _is_degraded_read(last.text, last.confidence, config.language),
+                    longest_ms,
+                )
+            else:
+                better = _ocr_quality_score(text, conf, config.language) > _ocr_quality_score(
+                    last.text, last.confidence, config.language
+                )
+            if better:
+                longest_ms = shown_ms
                 last.text = text
                 last.confidence = conf
                 if crop_jpeg is not None:
@@ -379,6 +430,7 @@ def run_extraction_pipeline(
                 crop_jpeg=crop_jpeg,
             )
             results.append(entry)
+            longest_ms = shown_ms
             if save_dir is not None:
                 ts_tag = "__".join(
                     ms_to_srt_timestamp(ms).replace(":", "_").replace(",", "_") for ms in (entry.start_ms, entry.end_ms)
@@ -387,6 +439,7 @@ def run_extraction_pipeline(
                 _save_image_unicode_safe(img_file, seg.frame_crop_bgr)
             if on_entry_added:
                 on_entry_added(entry)
+        unbroken = True
 
     return results
 

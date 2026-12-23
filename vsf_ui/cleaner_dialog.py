@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import traceback
 from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtGui import QCloseEvent, QColor, QFont
@@ -38,14 +39,20 @@ from vsf_core.ai_cleaner import (
 )
 from vsf_core.cleaner import (
     DEFAULT_WATERMARK_KEYWORDS,
+    DOUBT,
     CleanChange,
     CleanOptions,
     CleanReport,
     clean_subtitles_offline,
+    rescue_lost_lines,
+    restore_change,
 )
 from vsf_core.models import ROIBox, SubtitleEntry, ms_to_display_time
 from vsf_core.vision_cleaner import is_suspect_for_vision, proofread_subtitles_with_hybrid_vision
 from vsf_ui.icons import get_icon, render_svg_pixmap
+
+
+_UNFINISHED: set[QThread] = set()  # workers of closed dialogs that still wait for an answer
 
 
 class FetchModelsWorker(QThread):
@@ -106,6 +113,7 @@ class AICleanerWorker(QThread):
             offline_removed = 0
             offline_merged = 0
             offline_changes: list[CleanChange] = []
+            offline_notes: dict[int, CleanChange] = {}  # rows that stayed, but were edited or are doubtful
 
             has_visual_source = bool(self.video_path) or any(e.crop_jpeg is not None for e in self.entries)
 
@@ -119,12 +127,17 @@ class AICleanerWorker(QThread):
                 offline_removed = off_report.removed_count
                 offline_merged = off_report.merged_count
                 offline_changes = [c for c in off_report.changes if c.action in ("removed", "merged")]
+                offline_notes = {
+                    c.start_ms: c
+                    for c in off_report.changes
+                    if c.action == "edited" or (c.action == "keep" and c.reason.startswith(DOUBT))
+                }
 
             if self._cancelled:
                 self.completed.emit(
                     CleanReport(
                         entries=working_entries,
-                        changes=offline_changes,
+                        changes=sorted(offline_changes + list(offline_notes.values()), key=lambda c: c.start_ms),
                         removed_count=offline_removed,
                         merged_count=offline_merged,
                         kept_count=len(working_entries),
@@ -144,8 +157,17 @@ class AICleanerWorker(QThread):
                 should_cancel=self.is_cancelled,
             )
 
-            # Combine offline removals/merges with AI edits for unified diff preview
-            combined_changes = offline_changes + ai_report.changes
+            # Combine offline removals/merges with AI edits for unified diff preview. What the offline step noted
+            # about a row stays visible: its full old text, and the doubt if the AI did not change the row
+            ai_changes: list[CleanChange] = []
+            for change in ai_report.changes:
+                note = offline_notes.get(change.start_ms)
+                if note is not None and change.action == "keep" and not change.reason.startswith(DOUBT):
+                    change = note
+                elif note is not None and note.action == "edited":
+                    change.before_text = note.before_text
+                ai_changes.append(change)
+            combined_changes = offline_changes + ai_changes
             combined_changes.sort(key=lambda c: (c.start_ms, c.end_ms))
 
             merged_report = CleanReport(
@@ -158,7 +180,7 @@ class AICleanerWorker(QThread):
                 warnings=ai_report.warnings,
                 used_model=ai_report.used_model,
             )
-            self.completed.emit(merged_report)
+            self.completed.emit(rescue_lost_lines(self.entries, merged_report))
         except Exception as exc:
             self.failed.emit(f"{exc}\n\n{traceback.format_exc()}")
 
@@ -249,12 +271,16 @@ class SubtitleCleanerDialog(QDialog):
 
         merge_row = QHBoxLayout()
         merge_row.setSpacing(8)
-        self.chk_merge_dups = QCheckBox("Gộp câu trùng bị tách đoạn (chọn bản sạch nhất)")
+        self.chk_merge_dups = QCheckBox("Gộp câu bị quét tách đoạn, khi cách nhau tối đa")
+        self.chk_merge_dups.setToolTip(
+            "Hai câu giống nhau nhưng giữa chúng màn hình trống là hai câu riêng, nên khoảng này cần nhỏ.\n"
+            "Chỉ tăng lên khi bản quét cũ bị ngắt quãng giữa một câu."
+        )
         self.chk_merge_dups.setChecked(True)
         self.spin_merge_gap = QSpinBox()
-        self.spin_merge_gap.setRange(200, 3000)
-        self.spin_merge_gap.setSingleStep(100)
-        self.spin_merge_gap.setValue(1500)
+        self.spin_merge_gap.setRange(0, 3000)
+        self.spin_merge_gap.setSingleStep(20)
+        self.spin_merge_gap.setValue(CleanOptions().max_merge_gap_ms)
         self.spin_merge_gap.setSuffix(" ms")
         self.spin_merge_gap.setFixedWidth(100)
         merge_row.addWidget(self.chk_merge_dups, 1)
@@ -460,7 +486,13 @@ class SubtitleCleanerDialog(QDialog):
         self.chk_only_changed = QCheckBox("Chỉ hiện các dòng có thay đổi")
         self.chk_only_changed.setChecked(True)
         self.chk_only_changed.toggled.connect(self._refresh_preview_table)
+        self.btn_restore = QPushButton("Giữ lại dòng đã chọn")
+        self.btn_restore.setToolTip("Lấy lại nguyên văn các dòng bị xóa hoặc bị gộp (cũng có thể bấm đúp vào dòng đó)")
+        self.btn_restore.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore.setEnabled(False)
+        self.btn_restore.clicked.connect(self.on_restore_selected)
         prev_hdr.addWidget(self.lbl_summary, 1)
+        prev_hdr.addWidget(self.btn_restore)
         prev_hdr.addWidget(self.chk_only_changed)
         preview_layout.addLayout(prev_hdr)
 
@@ -488,6 +520,12 @@ class SubtitleCleanerDialog(QDialog):
         self.preview_table.setShowGrid(False)
         self.preview_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.preview_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+
+        self.preview_table.doubleClicked.connect(lambda _index: self.on_restore_selected())
+        self.preview_table.itemSelectionChanged.connect(
+            lambda: self.btn_restore.setEnabled(bool(self._selected_restorable()))
+        )
+        self._shown_changes: list[CleanChange] = []
 
         hdr = self.preview_table.horizontalHeader()
         hdr.setHighlightSections(False)
@@ -568,8 +606,10 @@ class SubtitleCleanerDialog(QDialog):
         wm = data.get("watermark_keywords")
         if isinstance(wm, list):
             self.txt_watermarks.setText(", ".join(str(x) for x in wm))
-        if isinstance(data.get("max_merge_gap_ms"), int):
-            self.spin_merge_gap.setValue(int(data["max_merge_gap_ms"]))
+        # Not the old "max_merge_gap_ms": every settings file holds its former default of 1500 ms, which joined
+        # separate lines with the same words
+        if isinstance(data.get("piece_gap_ms"), int):
+            self.spin_merge_gap.setValue(int(data["piece_gap_ms"]))
 
         provider = str(data.get("provider", "gemini"))
         idx = self.combo_provider.findData(provider)
@@ -613,7 +653,7 @@ class SubtitleCleanerDialog(QDialog):
                 "polish_rest_with_text": bool(self.chk_polish_text.isChecked()),
                 "api_keys_text": self._stored_keys_raw,
                 "watermark_keywords": wm_list,
-                "max_merge_gap_ms": int(self.spin_merge_gap.value()),
+                "piece_gap_ms": int(self.spin_merge_gap.value()),
             }
         )
 
@@ -710,7 +750,7 @@ class SubtitleCleanerDialog(QDialog):
     def on_run_offline(self) -> None:
         self._persist_current_settings()
         report = clean_subtitles_offline(self._orig_entries, self._build_offline_options())
-        self._apply_report_preview(report)
+        self._apply_report_preview(rescue_lost_lines(self._orig_entries, report))
 
     def on_fetch_models(self) -> None:
         cfg = self._build_ai_config()
@@ -825,6 +865,7 @@ class SubtitleCleanerDialog(QDialog):
 
     def _on_ai_failed(self, err: str) -> None:
         self._reset_ai_buttons()
+        self.btn_apply.setEnabled(self._last_report is not None)  # the offline result is still there
         self.ai_progress.setFormat("Lỗi gọi AI")
         QMessageBox.critical(self, "Lỗi AI Chuẩn hóa", err)
 
@@ -843,9 +884,13 @@ class SubtitleCleanerDialog(QDialog):
     def _apply_report_preview(self, report: CleanReport) -> None:
         self._last_report = report
         self.btn_apply.setEnabled(True)
+        kinds = Counter(self._removal_kind(c) for c in report.changes if c.action == "removed")
+        detail = f" ({', '.join(f'{kind} {n}' for kind, n in kinds.most_common())})" if kinds else ""
+        doubtful = sum(c.action == "keep" and c.reason.startswith(DOUBT) for c in report.changes)
         self.lbl_summary.setText(
             f"Xem trước: {len(self._orig_entries)} → {len(report.entries)} dòng  •  "
-            f"Xóa: {report.removed_count}  •  Gộp: {report.merged_count}  •  Sửa: {report.edited_count}"
+            f"Xóa: {report.removed_count}{detail}  •  Gộp: {report.merged_count}  •  Sửa: {report.edited_count}"
+            f"  •  Nên xem lại: {doubtful}"
         )
         if report.warnings:
             self.lbl_warning.setText(" | ".join(report.warnings))
@@ -853,6 +898,30 @@ class SubtitleCleanerDialog(QDialog):
         else:
             self._warning_banner.setVisible(False)
         self._refresh_preview_table()
+
+    @staticmethod
+    def _removal_kind(change: CleanChange) -> str:
+        if change.reason.startswith("👁"):
+            return "AI nhìn ảnh"
+        if change.reason.startswith("AI"):
+            return "AI văn bản"
+        return "Watermark" if change.reason.startswith("Watermark") else "Rác ngắn"
+
+    def _selected_restorable(self) -> list[CleanChange]:
+        rows = sorted({idx.row() for idx in self.preview_table.selectedIndexes()})
+        picked = [self._shown_changes[r] for r in rows if r < len(self._shown_changes)]
+        return [c for c in picked if c.action in ("removed", "merged") and c.sources]
+
+    def on_restore_selected(self) -> None:
+        """Put the selected removed or joined lines back into the result."""
+        if self._last_report is None or self._ai_worker is not None:
+            return
+        picked = self._selected_restorable()
+        if not picked:
+            return
+        for change in picked:
+            restore_change(self._last_report, change)
+        self._apply_report_preview(self._last_report)
 
     def _refresh_preview_table(self) -> None:
         self.preview_table.setRowCount(0)
@@ -863,8 +932,9 @@ class SubtitleCleanerDialog(QDialog):
         rows_to_show = [
             c
             for c in self._last_report.changes
-            if (not only_changed) or c.action != "keep" or c.reason.startswith("Nghi ngờ")
+            if (not only_changed) or c.action != "keep" or c.reason.startswith(DOUBT)
         ]
+        self._shown_changes = rows_to_show
 
         badge_map = {
             "removed": ("Xóa", QColor("#F87171")),
@@ -884,7 +954,7 @@ class SubtitleCleanerDialog(QDialog):
                 label, color = ("Vision sửa", QColor("#C084FC"))
             elif ch.reason.startswith("👁") and ch.action == "removed":
                 label, color = ("Vision xóa", QColor("#F87171"))
-            elif ch.action == "keep" and ch.reason.startswith("Nghi ngờ"):
+            elif ch.action == "keep" and ch.reason.startswith(DOUBT):
                 label, color = ("Nghi ngờ (giữ)", QColor("#FBBF24"))
             else:
                 label, color = badge_map.get(ch.action, (ch.action, QColor("#E4E4E7")))
@@ -915,10 +985,21 @@ class SubtitleCleanerDialog(QDialog):
         self._persist_current_settings()
         self.accept()
 
+    def done(self, result: int) -> None:
+        """Every way out (Esc, "Đóng", the window's X, "Áp dụng") ends here: never leave a running thread behind."""
+        for worker in (self._ai_worker, self._models_worker):
+            if worker is None or not worker.isRunning():
+                continue
+            if worker is self._ai_worker:
+                worker.request_cancel()
+            if not worker.wait(3000):
+                # Still waiting for the network. Destroying it now would crash the program and lose the table
+                worker.setParent(None)
+                _UNFINISHED.add(worker)
+                worker.finished.connect(lambda w=worker: _UNFINISHED.discard(w))
+                worker.disconnect(self)
+        super().done(result)
+
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
-        if self._ai_worker is not None and self._ai_worker.isRunning():
-            self._ai_worker.request_cancel()
-            self._ai_worker.wait(3000)
-        if self._models_worker is not None and self._models_worker.isRunning():
-            self._models_worker.wait(2000)
+        self.done(QDialog.DialogCode.Rejected)
         event.accept()

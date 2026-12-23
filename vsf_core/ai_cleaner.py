@@ -9,7 +9,7 @@ strictly outside the Git repository under %APPDATA%\\VideoSubFinderModern\\setti
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -19,8 +19,19 @@ import time
 from typing import Any, Callable
 import requests
 
-from vsf_core.cleaner import CleanChange, CleanReport, strip_vietnamese_accents, vietnamese_cleanliness_score
+from vsf_core.cleaner import (
+    CLEAR_CONFIDENCE,
+    DOUBT,
+    CleanChange,
+    CleanReport,
+    is_number_line,
+    read_clearly,
+    same_line,
+    strip_vietnamese_accents,
+    vietnamese_cleanliness_score,
+)
 from vsf_core.models import SubtitleEntry
+from vsf_core.vi_spelling import unknown_words
 
 DEFAULT_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
@@ -59,9 +70,10 @@ Nhiệm vụ của bạn là sửa lỗi nhận diện chữ (OCR) cho danh sác
 Quy tắc bắt buộc:
 1. Chỉ sửa lỗi OCR: lỗi sai dấu thanh, lỗi nuốt/nhầm ký tự cuối, lỗi dính từ thiếu khoảng trắng, ký tự rác thừa. Ưu tiên sửa sát mặt chữ OCR nhất, KHÔNG tự bịa từ mới làm lệch nghĩa gốc.
 2. GIỮ NGUYÊN ý nghĩa, văn phong nhân vật, ngôn ngữ gốc (không dịch sang ngôn ngữ khác) và giữ dấu ba chấm "..." ở cuối các câu nói ngập ngừng/bỏ lửng.
-3. Nếu một dòng hoàn toàn là rác OCR vô nghĩa (kể cả ký tự đơn lẻ rời rạc do nhiễu nền không ăn nhập ngữ cảnh) hoặc là dòng credit/watermark web phim, đặt "drop": true và "text": "".
-4. KHÔNG được thêm, bớt hay đổi số "id". Trả về ĐÚNG số lượng phần tử và đúng từng "id".
-5. Chỉ trả về duy nhất một mảng JSON hợp lệ có cấu trúc:
+3. Nếu một dòng hoàn toàn là rác OCR vô nghĩa (kể cả ký tự đơn lẻ rời rạc do nhiễu nền không ăn nhập ngữ cảnh) hoặc là dòng credit/watermark web phim, đặt "drop": true và "text": "". Câu ngắn có nghĩa ("Báo", "Đi", "Ta...") KHÔNG phải rác.
+4. KHÔNG thêm dấu chấm, dấu phẩy cuối câu nếu đầu vào không có. "prev" (nếu có) là câu thoại ngay trước, chỉ để hiểu ngữ cảnh.
+5. KHÔNG được thêm, bớt hay đổi số "id". Trả về ĐÚNG số lượng phần tử và đúng từng "id".
+6. Chỉ trả về duy nhất một mảng JSON hợp lệ có cấu trúc:
 [{"id": 1, "text": "câu đã sửa sạch", "drop": false}]"""
 
 # Backward-compatible alias for generic default system prompt
@@ -91,35 +103,68 @@ _AI_NORM_RE = re.compile(r"[\W_]+", flags=re.UNICODE)
 _WATERMARK_HINT_RE = re.compile(r"(?i)vietsub|subteam|\b[a-z0-9-]+\.(?:me|com|net|org|tv|vn|cc|xyz|top|info)\b")
 
 
-def ai_change_is_safe(orig_text: str, new_text: str, drop: bool, has_image: bool = False) -> bool:
+CERTAIN_CONFIDENCE = 0.998  # all wrongly read lines of a checked film were below it, two thirds of the lines above
+ANSWER_REFUSED = f"{DOUBT}: AI định xóa/đổi nhưng chữ đọc rõ, đã giữ"
+
+
+def _letters(text: str) -> str:
+    return strip_vietnamese_accents(_AI_NORM_RE.sub("", text.lower()))
+
+
+def _without_watermark(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not _WATERMARK_HINT_RE.search(line)).strip()
+
+
+def is_certain(entry: SubtitleEntry) -> bool:
+    """
+    True for a scanned line that needs no spelling check: an AI without the picture can only make it worse.
+    Lines of an .srt file have no picture and no measured confidence, so they are never certain.
+    """
+    return entry.crop_jpeg is not None and entry.confidence >= CERTAIN_CONFIDENCE and unknown_words(entry.text) == 0
+
+
+def ai_change_is_safe(
+    orig_text: str, new_text: str, drop: bool, has_image: bool = False, confidence: float = 1.0
+) -> bool:
     """
     Recall guard for AI answers: a line the OCR read cleanly may not be deleted, nor swapped for an
     unrelated sentence (an AI that shifts ids puts a neighbour's text on the wrong timestamp).
-    Garbage OCR, credit/watermark lines and, when the AI saw the picture, tiny 1-3 letter cues stay free to fix.
+    Free to change are garbage, credit/watermark lines and, when the AI saw the picture, tiny lines that
+    the readers were not sure of (`confidence`).
     """
-    orig_norm = strip_vietnamese_accents(_AI_NORM_RE.sub("", orig_text.lower()))
-    if not orig_norm or vietnamese_cleanliness_score(orig_text) < 0.65:
+    own = _without_watermark(orig_text)
+    letters = _letters(own)
+    if not letters:
         return True
-    if _WATERMARK_HINT_RE.search(orig_text):
+    sure = confidence >= CLEAR_CONFIDENCE
+    # Without the picture nobody can tell garbage from a badly read line, so half of the words being real is enough
+    readable = vietnamese_cleanliness_score(own) >= (0.65 if has_image or not (drop or not new_text.strip()) else 0.38)
+    if not readable and not (sure and is_number_line(own)):
         return True
-    if has_image and len(orig_norm) < 4:
+    if has_image and not sure and len(letters) < 4:
         return True
     if drop or not new_text.strip():
         return False
-    return _only_spelling_fixes(orig_text, new_text)
+    if has_image and not sure and same_line(own, new_text):
+        return True  # the picture decides between two bad readings
+    return _only_spelling_fixes(own, new_text, has_image or not sure) or (
+        own != orig_text and _only_spelling_fixes(orig_text, new_text, False)
+    )
 
 
 def _ai_words(text: str) -> list[str]:
-    return [w for w in (strip_vietnamese_accents(_AI_NORM_RE.sub("", tok.lower())) for tok in text.split()) if w]
+    return [w for w in (_letters(tok) for tok in text.split()) if w]
 
 
-def _only_spelling_fixes(orig_text: str, new_text: str) -> bool:
+def _only_spelling_fixes(orig_text: str, new_text: str, may_add_word: bool = True) -> bool:
     """
     True when `new_text` keeps the meaning of a clean OCR line: casing, accents and punctuation may change,
     a misread word may be corrected to a look-alike ("gười"->"người", "nhuynh"->"là huynh"), at most one
     short word may be added, but no real word may vanish or turn into a different one ("cô"->"bất cứ").
     """
     old_w, new_w = _ai_words(orig_text), _ai_words(new_text)
+    if len(old_w) == 1 and old_w != new_w:
+        return False  # nothing around it shows that a single clear word is wrong
     inserted = 0
     for op, i1, i2, j1, j2 in SequenceMatcher(None, old_w, new_w, autojunk=False).get_opcodes():
         if op == "equal":
@@ -127,16 +172,171 @@ def _only_spelling_fixes(orig_text: str, new_text: str) -> bool:
         old_chunk, new_chunk = "".join(old_w[i1:i2]), "".join(new_w[j1:j2])
         if op == "insert":
             inserted += j2 - j1
-            if inserted > 1:
+            if inserted > 1 or not may_add_word:
                 return False
         elif op == "delete":
-            if len(old_chunk) > 1:  # a whole word removed
+            if len(old_chunk) > 1 or old_chunk in "aeiouy":  # a whole word removed ("À", "Y" are words too)
                 return False
         elif SequenceMatcher(None, old_chunk, new_chunk).ratio() < 0.75:
             one_letter_misread = len(old_chunk) == len(new_chunk) and sum(x != y for x, y in zip(old_chunk, new_chunk)) == 1
             if not one_letter_misread:  # "đà"->"là" is OCR, "cô"->"bất cứ" is rewording
                 return False
     return True
+
+
+_TOKEN_RE = re.compile(r"^([\W_]*)(.*?)([\W_]*)$", flags=re.DOTALL)
+
+
+def _take_spelling_only(orig_text: str, new_text: str) -> str:
+    """
+    The words of `new_text` with the marks and line breaks of `orig_text`: AIs like to add full stops and commas
+    that are not on the screen. Texts with a different number of words are returned unchanged.
+    """
+    pieces = re.split(r"(\s+)", orig_text)
+    words = new_text.split()
+    if len([p for p in pieces if p.strip()]) != len(words):
+        return new_text
+    out: list[str] = []
+    for piece in pieces:
+        if not piece.strip():
+            out.append(piece)
+            continue
+        before, core, after = _TOKEN_RE.match(piece).groups()
+        new_core = _TOKEN_RE.match(words[0]).group(2)
+        words.pop(0)
+        out.append(piece if not core or not new_core or core.lower() == new_core.lower() else before + new_core + after)
+    return "".join(out)
+
+
+@dataclass(slots=True)
+class Verdict:
+    """What becomes of one line after the AI answered."""
+
+    action: str  # "keep" | "edit" | "drop"
+    text: str
+    refused: bool = False  # the AI wanted something that could lose a line
+
+
+def _parse_answers(count: int, answers: list[dict[str, Any]]) -> tuple[dict[int, tuple[str, bool]], bool]:
+    """({id: (text, drop)}, complete); complete = every id was answered exactly once."""
+    parsed: list[tuple[int, str, bool]] = []
+    for obj in answers:
+        try:
+            item_id = int(str(obj["id"]).strip().lstrip("#"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        text = obj.get("text")
+        text = text.strip() if isinstance(text, str) else ""
+        flag = obj.get("drop")
+        drop = flag.strip().lower() in ("true", "1", "yes") if isinstance(flag, str) else bool(flag)
+        if flag is None and not text:
+            drop = True
+        parsed.append((item_id, text, drop))
+    ids = [p[0] for p in parsed]
+    if sorted(ids) == list(range(count)):  # counted from 0
+        parsed = [(i + 1, t, d) for i, t, d in parsed]
+        ids = [i + 1 for i in ids]
+    by_id: dict[int, tuple[str, bool]] = {}
+    for item_id, text, drop in parsed:
+        by_id.setdefault(item_id, (text, drop))
+    return by_id, sorted(ids) == list(range(1, count + 1))
+
+
+def _is_neighbours_text(rows: list[SubtitleEntry], i: int, new_text: str) -> bool:
+    """The answer reads like the line before or after, not like this one: the AI slipped by one."""
+    own, new = _letters(rows[i].text), _letters(new_text)
+    if not own or not new:
+        return False
+    here = SequenceMatcher(None, own, new, autojunk=False).ratio()
+    for j in (i - 1, i + 1):
+        other = _letters(rows[j].text) if 0 <= j < len(rows) else ""
+        if len(other) >= 3:
+            there = SequenceMatcher(None, other, new, autojunk=False).ratio()
+            if there >= 0.75 and there > here + 0.2:
+                return True
+    return False
+
+
+def judge_ai_answers(
+    rows: list[SubtitleEntry], answers: list[dict[str, Any]], has_image: bool
+) -> tuple[list[Verdict | None], str]:
+    """
+    Check the answer to one request against what the OCR read. Returns one verdict per row (None = no usable
+    answer) and a warning ("" = none). Nothing that was read clearly is ever dropped here.
+    """
+    by_id, complete = _parse_answers(len(rows), answers)
+
+    # The clear lines of the batch tell whether the AI answered the right question at all
+    clear = [
+        (row.text, by_id[i])
+        for i, row in enumerate(rows, start=1)
+        if i in by_id and read_clearly(row.text, row.confidence) and _without_watermark(row.text)
+    ]
+    wrong = sum(drop or not same_line(own, text) for own, (text, drop) in clear)
+    if len(clear) >= 5 and wrong * 2 > len(clear):
+        return [None] * len(rows), f"AI trả lời lệch hoặc xóa {wrong}/{len(clear)} câu đọc rõ nên không dùng câu trả lời này"
+
+    verdicts: list[Verdict | None] = []
+    for i, row in enumerate(rows):
+        if i + 1 not in by_id:
+            verdicts.append(None)
+            continue
+        text, drop = by_id[i + 1]
+        own = _without_watermark(row.text)
+        nothing = drop or not text
+        if nothing and row.text.strip():
+            # An answer with missing or double ids may have slipped, so it may not remove anything but credits
+            allowed = drop and (complete or not own)
+        elif nothing:
+            allowed = drop
+        else:
+            allowed = not _is_neighbours_text(rows, i, text)
+        if not allowed or not ai_change_is_safe(row.text, text, nothing, has_image, row.confidence):
+            verdicts.append(Verdict("keep", row.text, refused=True))
+        elif nothing:
+            verdicts.append(Verdict("drop", ""))
+        else:
+            if read_clearly(row.text, row.confidence):
+                text = _take_spelling_only(own if own and len(own.split()) == len(text.split()) else row.text, text)
+            verdicts.append(Verdict("keep" if text == row.text else "edit", text))
+    return verdicts, ""
+
+
+def build_ai_report(
+    entries: list[SubtitleEntry],
+    outcomes: dict[int, tuple[Verdict | None, str, float | None]],
+    warnings: list[str],
+    used_model: str,
+) -> CleanReport:
+    """
+    The report for `entries`: `outcomes[i]` = (verdict, reason, new confidence); rows without one stay as they are.
+    Times are always those of the original rows, and there is exactly one change per row, in the same order.
+    """
+    report = CleanReport(entries=[], changes=[], warnings=warnings, used_model=used_model)
+    for i, orig in enumerate(entries):
+        verdict, reason, confidence = outcomes.get(i, (None, "Giữ nguyên", None))
+        verdict = verdict or Verdict("keep", orig.text)
+        if verdict.refused:
+            reason, confidence = ANSWER_REFUSED, None
+        action = {"keep": "keep", "edit": "edited", "drop": "removed"}[verdict.action]
+        if action == "removed":
+            report.removed_count += 1
+            report.changes.append(
+                CleanChange(action, orig.start_ms, orig.end_ms, orig.text, "", reason, [replace(orig)])
+            )
+            continue
+        report.edited_count += action == "edited"
+        report.entries.append(
+            replace(
+                orig,
+                index=len(report.entries) + 1,
+                text=verdict.text,
+                confidence=orig.confidence if confidence is None else confidence,
+            )
+        )
+        report.changes.append(CleanChange(action, orig.start_ms, orig.end_ms, orig.text, verdict.text, reason))
+    report.kept_count = len(report.entries)
+    return report
 
 
 def build_ai_system_prompt(config: AICleanerConfig) -> str:
@@ -601,43 +801,30 @@ def proofread_subtitles_with_ai(
     if not entries:
         return CleanReport(entries=[], changes=[])
 
-    batch_size = max(5, min(80, int(config.batch_size)))
-    total_batches = (len(entries) + batch_size - 1) // batch_size
-
-    out_entries: list[SubtitleEntry] = []
-    changes: list[CleanChange] = []
     warnings: list[str] = []
-    removed_count = 0
-    edited_count = 0
     key_cursor = [0]
     active_model = [config.model.strip() or (DEFAULT_GEMINI_MODELS[0] if config.provider == "gemini" else "qwen2.5:7b")]
+    outcomes: dict[int, tuple[Verdict | None, str, float | None]] = {}
+
+    # Rows without text have nothing to check, and certain rows can only get worse without their picture
+    todo = [i for i, e in enumerate(entries) if e.text.strip() and not is_certain(e)]
+    batch_size = max(5, min(80, int(config.batch_size)))
+    total_batches = (len(todo) + batch_size - 1) // batch_size
+
+    def leave(rows: list[int], reason: str) -> None:
+        for i in rows:
+            outcomes[i] = (None, reason, None)
 
     for b_idx in range(total_batches):
-        if should_cancel and should_cancel():
+        cancelled = bool(should_cancel and should_cancel())
+        if not cancelled and b_idx > 0 and config.provider == "gemini" and config.inter_batch_delay_sec > 0:
+            cancelled = _cancellable_sleep(float(config.inter_batch_delay_sec), should_cancel)
+        if cancelled:
             warnings.append("Đã dừng AI chuẩn hóa giữa chừng theo yêu cầu.")
-            # Preserve remaining unprocessed entries untouched
-            for rem in entries[b_idx * batch_size :]:
-                out_entries.append(
-                    SubtitleEntry(
-                        len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence, rem.crop_jpeg
-                    )
-                )
-                changes.append(CleanChange("keep", rem.start_ms, rem.end_ms, rem.text, rem.text, "Chưa xử lý (đã dừng)"))
+            leave(todo[b_idx * batch_size :], "Chưa xử lý (đã dừng)")
             break
 
-        batch = entries[b_idx * batch_size : (b_idx + 1) * batch_size]
-        if b_idx > 0 and config.provider == "gemini" and config.inter_batch_delay_sec > 0:
-            if _cancellable_sleep(float(config.inter_batch_delay_sec), should_cancel):
-                warnings.append("Đã dừng AI chuẩn hóa giữa chừng theo yêu cầu.")
-                for rem in entries[b_idx * batch_size :]:
-                    out_entries.append(
-                        SubtitleEntry(
-                            len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence, rem.crop_jpeg
-                        )
-                    )
-                    changes.append(CleanChange("keep", rem.start_ms, rem.end_ms, rem.text, rem.text, "Chưa xử lý (đã dừng)"))
-                break
-
+        batch = todo[b_idx * batch_size : (b_idx + 1) * batch_size]
         if progress_cb:
             progress_cb(
                 b_idx + 1,
@@ -645,7 +832,12 @@ def proofread_subtitles_with_ai(
                 f"Đang xử lý lô {b_idx + 1}/{total_batches} ({len(batch)} dòng — {active_model[0]})...",
             )
 
-        payload = [{"id": i + 1, "text": item.text} for i, item in enumerate(batch)]
+        payload: list[dict[str, Any]] = []
+        for pos, i in enumerate(batch):
+            item: dict[str, Any] = {"id": pos + 1, "text": entries[i].text}
+            if i > 0 and (pos == 0 or batch[pos - 1] != i - 1) and entries[i - 1].text.strip():
+                item["prev"] = entries[i - 1].text
+            payload.append(item)
 
         try:
             if config.provider == "gemini":
@@ -661,91 +853,19 @@ def proofread_subtitles_with_ai(
             else:
                 ai_items = _call_openai_compat_batch(payload, config, key_cursor, should_cancel=should_cancel)
 
-            by_id: dict[int, dict[str, Any]] = {}
-            for obj in ai_items:
-                try:
-                    item_id = int(obj["id"])
-                    by_id[item_id] = obj
-                except (KeyError, TypeError, ValueError):
-                    continue
-
-            for local_idx, orig in enumerate(batch, start=1):
-                ai_obj = by_id.get(local_idx)
-                if ai_obj is None or not orig.text.strip():
-                    # Missing ID from AI output -> safely keep original
-                    out_entries.append(
-                        SubtitleEntry(
-                            len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence, orig.crop_jpeg
-                        )
-                    )
-                    changes.append(CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, orig.text, "Giữ nguyên"))
-                    continue
-
-                drop_flag = bool(ai_obj.get("drop", False))
-                new_text = str(ai_obj.get("text", "")).strip()
-                if not ai_change_is_safe(orig.text, new_text, drop_flag):
-                    out_entries.append(
-                        SubtitleEntry(
-                            len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence, orig.crop_jpeg
-                        )
-                    )
-                    changes.append(
-                        CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, orig.text, "Giữ nguyên (AI định xóa/đổi câu đọc rõ)")
-                    )
-                    continue
-                if drop_flag or not new_text:
-                    removed_count += 1
-                    changes.append(
-                        CleanChange("removed", orig.start_ms, orig.end_ms, orig.text, "", "AI loại bỏ dòng rác")
-                    )
-                    continue
-
-                out_entries.append(
-                    SubtitleEntry(
-                        len(out_entries) + 1, orig.start_ms, orig.end_ms, new_text, orig.confidence, orig.crop_jpeg
-                    )
-                )
-                if new_text != orig.text:
-                    edited_count += 1
-                    changes.append(
-                        CleanChange("edited", orig.start_ms, orig.end_ms, orig.text, new_text, "AI sửa chính tả")
-                    )
-                else:
-                    changes.append(
-                        CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, new_text, "Giữ nguyên")
-                    )
+            verdicts, warning = judge_ai_answers([entries[i] for i in batch], ai_items, has_image=False)
+            if warning:
+                warnings.append(f"Lô {b_idx + 1}/{total_batches}: {warning}.")
+            reasons = {"edit": "AI sửa chính tả", "drop": "AI loại bỏ dòng rác"}
+            for i, verdict in zip(batch, verdicts):
+                outcomes[i] = (verdict, reasons.get(verdict.action if verdict else "", "Giữ nguyên"), None)
         except FatalAIConfigError as exc:
             # Stop immediately on model-not-found / invalid-key errors instead of repeating for every batch
             warnings.append(str(exc))
-            for rem in entries[b_idx * batch_size :]:
-                out_entries.append(
-                    SubtitleEntry(
-                        len(out_entries) + 1, rem.start_ms, rem.end_ms, rem.text, rem.confidence, rem.crop_jpeg
-                    )
-                )
-                changes.append(
-                    CleanChange("keep", rem.start_ms, rem.end_ms, rem.text, rem.text, "Giữ nguyên (lỗi cấu hình AI)")
-                )
+            leave(todo[b_idx * batch_size :], "Giữ nguyên (lỗi cấu hình AI)")
             break
         except Exception as exc:
             warnings.append(f"Lô {b_idx + 1}/{total_batches} giữ nguyên bản gốc do lỗi: {exc}")
-            for orig in batch:
-                out_entries.append(
-                    SubtitleEntry(
-                        len(out_entries) + 1, orig.start_ms, orig.end_ms, orig.text, orig.confidence, orig.crop_jpeg
-                    )
-                )
-                changes.append(
-                    CleanChange("keep", orig.start_ms, orig.end_ms, orig.text, orig.text, "Giữ nguyên (lỗi API)")
-                )
+            leave(batch, "Giữ nguyên (lỗi API)")
 
-    return CleanReport(
-        entries=out_entries,
-        changes=changes,
-        removed_count=removed_count,
-        merged_count=0,
-        edited_count=edited_count,
-        kept_count=len(out_entries),
-        warnings=warnings,
-        used_model=active_model[0],
-    )
+    return build_ai_report(entries, outcomes, warnings, active_model[0])
