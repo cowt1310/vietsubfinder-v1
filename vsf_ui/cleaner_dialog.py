@@ -271,12 +271,12 @@ class SubtitleCleanerDialog(QDialog):
 
         merge_row = QHBoxLayout()
         merge_row.setSpacing(8)
-        self.chk_merge_dups = QCheckBox("Gộp câu bị quét tách đoạn, khi cách nhau tối đa")
+        self.chk_merge_dups = QCheckBox("Gộp các dòng gần giống nhau, khi cách nhau tối đa")
         self.chk_merge_dups.setToolTip(
-            "Hai câu giống nhau nhưng giữa chúng màn hình trống là hai câu riêng, nên khoảng này cần nhỏ.\n"
-            "Chỉ tăng lên khi bản quét cũ bị ngắt quãng giữa một câu."
+            "Để trống: không gộp câu nào, hai câu giống nhau nói liền nhau vẫn là hai câu, mỗi câu giữ giờ riêng.\n"
+            "Chỉ tích khi lọc file SRT cũ bị cắt vụn một câu thành nhiều dòng."
         )
-        self.chk_merge_dups.setChecked(True)
+        self.chk_merge_dups.setChecked(CleanOptions().merge_duplicates)
         self.spin_merge_gap = QSpinBox()
         self.spin_merge_gap.setRange(0, 3000)
         self.spin_merge_gap.setSingleStep(20)

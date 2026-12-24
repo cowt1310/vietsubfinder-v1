@@ -191,19 +191,11 @@ def test_line_that_leaves_before_the_other_line_ends_the_segment(tmp_path):
     _assert_bounds(segs[1], 40, 60)
 
 
-def test_left_and_right_aligned_cues_need_the_any_alignment(tmp_path):
+def test_text_that_is_not_in_the_middle_is_no_subtitle(tmp_path):
     cues = [(20, 45, ["LEFT LINE"], 90), (60, 85, ["RIGHT LINE"], 540), (100, 125, ["MIDDLE"], W // 2)]
     video = _make_video(tmp_path / "a.avi", 140, cues)
-    assert len(_scan(video)) < 3
-    segs = _scan(video, text_alignment="any")
-    assert len(segs) == 3
-    for seg, (first, last, *_rest) in zip(segs, cues):
-        _assert_bounds(seg, first, last)
-
-
-def test_unknown_alignment_is_refused():
-    with pytest.raises(ValueError):
-        OriginalRules(frame_w=W, frame_h=H, alignment="diagonal")
+    (seg,) = _scan(video)
+    _assert_bounds(seg, 100, 125)
 
 
 def test_moving_background_without_text_gives_nothing(tmp_path):
@@ -486,13 +478,22 @@ def test_segment_continues_when_the_letters_stay_through_a_change_of_the_scene(t
     assert segs[1].continues
 
 
+@pytest.mark.parametrize("last", range(40, 44))
+@pytest.mark.parametrize("frames_without", [1, 2])
+def test_line_that_goes_off_for_a_single_frame_is_another_line(tmp_path, last, frames_without):
+    cues = [(20, last, [LONG_LINE]), (last + frames_without, 70, [LONG_LINE])]
+    first, second = _scan(_make_video(tmp_path / "blink.avi", 90, cues))
+    assert (first.end_ms, second.start_ms) == (last * 40, (last + frames_without) * 40)
+    assert not second.continues
+
+
 def _entries_of(monkeypatch, cues):
     """What the pipeline makes of (start_ms, end_ms, continues, text) segments."""
     from vsf_core import pipeline
     from vsf_core.models import CandidateSegment
 
     crop = np.zeros((20, 60, 3), np.uint8)
-    segs = [CandidateSegment(a, b, crop, crop, [], crop + i, continues=c) for i, (a, b, c, _) in enumerate(cues)]
+    segs = [CandidateSegment(a, b, crop, crop, [], crop + i, continues=c) for i, (a, b, c, *_) in enumerate(cues)]
     monkeypatch.setattr(pipeline, "iter_original_segments", lambda **_: iter(segs))
     monkeypatch.setattr(pipeline, "learn_static_overlay", lambda *_: None)
 
@@ -501,8 +502,11 @@ def _entries_of(monkeypatch, cues):
             pass
 
         def read_cue(self, raw, darkest, min_confidence, *more):
-            text = cues[int(darkest[0, 0, 0])][3]
-            return [LineRead(text, 0.99, (0, 0, 60, 20))] if text else []
+            text, chinese = (*cues[int(darkest[0, 0, 0])][3:], "")[:2]
+            if isinstance(chinese, str):
+                chinese = LineRead(chinese, 0.99, (0, 20, 60, 40), foreign=True)
+            lines = [LineRead(text, 0.99, (0, 0, 60, 20)), chinese]
+            return [line for line in lines if line.text]
 
     entries = pipeline.run_extraction_pipeline("x.mp4", ScanConfig(detector="original"), ocr_engine=Engine())
     return [(e.start_ms, e.end_ms, e.text) for e in entries]
@@ -518,6 +522,13 @@ def test_pieces_of_one_line_become_one_entry(monkeypatch):
     assert _entries_of(monkeypatch, cues) == [(1000, 4000, "Nhận lỗi")]
 
 
+def test_garbled_piece_of_a_line_joins_it_but_two_clear_lines_never_do(monkeypatch):
+    pieces = [(1000, 1300, False, "Kiep van ngung ty", "劫云凝聚"), (1300, 3000, True, "Kiếp vân ngưng tụ", "劫云凝聚")]
+    assert _entries_of(monkeypatch, pieces) == [(1000, 3000, "Kiếp vân ngưng tụ")]
+    two = [(1000, 2000, False, "Hắn đã đi rồi"), (2000, 3000, True, "Nàng đã đi rồi")]
+    assert len(_entries_of(monkeypatch, two)) == 2
+
+
 def test_longest_piece_decides_what_the_line_says(monkeypatch):
     cues = [(1000, 1300, False, "Khó thoát mắt mạng"), (1300, 3000, True, "Khó thoát mất mạng"), (3000, 3300, True, "Khó thoát mặt mạng")]
     assert _entries_of(monkeypatch, cues) == [(1000, 3300, "Khó thoát mất mạng")]
@@ -528,6 +539,48 @@ def test_line_that_appears_from_left_to_right_is_one_entry(monkeypatch):
     assert _entries_of(monkeypatch, cues) == [(1000, 3000, "Cũng khó thoát cảnh mất mạng, đạo hạnh tiêu tan")]
     spoken = [(1000, 1900, False, "Ta nói"), (1900, 3000, True, "Ta nói ngươi đi đi")]
     assert len(_entries_of(monkeypatch, spoken)) == 2
+
+
+def test_equal_lines_over_different_chinese_lines_stay_two_entries(monkeypatch):
+    """Both were said: the translation is the same and stays on screen, but the line below it changes."""
+    said = "Muốn đi khắp tứ đại Tiên Vực"
+    cues = [(1000, 2240, False, said, "想走遍四大仙域"), (2240, 3240, True, said, "走遍天下")]
+    assert _entries_of(monkeypatch, cues) == [(1000, 2240, said), (2240, 3240, said)]
+    unread = [cues[0], (2240, 2400, True, said, ""), (2400, 3240, True, said, "走遍天下")]
+    assert _entries_of(monkeypatch, unread) == [(1000, 2400, said), (2400, 3240, said)]
+    pieces = [cues[0], (2240, 3240, True, said, "想走遍四大仙城")]  # one letter read differently: still the same line
+    assert _entries_of(monkeypatch, pieces) == [(1000, 3240, said)]
+
+
+def test_scraps_of_one_chinese_line_do_not_cut_a_line_in_two(monkeypatch):
+    """On a bright scene only a part of it can be read, not always the same one, and doubtful signs can be wrong."""
+    said = "Thì ngươi không có duyên với tiên thuật này"
+
+    def read(text: str, left: int, right: int, confidence: float = 0.99) -> LineRead:
+        return LineRead(text, confidence, (left, 97, right, 195), foreign=True)
+
+    whole = read("则你与这仙术无缘", 602, 1127)
+    for before, now in [
+        (read("子", 939, 1052, 0.6), whole),
+        (read("无缘", 1000, 1127), whole),
+        (read("则你与", 602, 800), read("术无缘", 930, 1127)),
+    ]:
+        for pair in ((before, now), (now, before)):
+            cues = [(1000, 1500, False, said, pair[0]), (1500, 3000, True, said, pair[1])]
+            assert _entries_of(monkeypatch, cues) == [(1000, 3000, said)]
+    other = [(1000, 1500, False, said, read("则你与这", 602, 865)), (1500, 3000, True, said, read("无法修炼此法", 640, 1090))]
+    assert len(_entries_of(monkeypatch, other)) == 2
+    doubtful = (1500, 1800, True, said, read("子", 939, 1052, 0.6))
+    after_it = [(1000, 1500, False, said, whole), doubtful, (1800, 3000, True, said, read("无法修炼此法", 640, 1090))]
+    assert _entries_of(monkeypatch, after_it) == [(1000, 1800, said), (1800, 3000, said)]
+
+
+def test_short_answer_that_joins_a_long_line_is_not_swallowed_by_it(monkeypatch):
+    long = "- Bọn họ cũng đừng hòng sống sót"
+    cues = [(1000, 2000, False, long), (2000, 2800, True, "- Ừ\n" + long)]
+    assert _entries_of(monkeypatch, cues) == [(1000, 2000, long), (2000, 2800, "- Ừ\n" + long)]
+    junk = [(1000, 2000, False, long), (2000, 2800, True, "x7\n" + long)]
+    assert _entries_of(monkeypatch, junk) == [(1000, 2800, long)]
 
 
 def test_unread_segment_with_a_gap_keeps_equal_lines_apart(monkeypatch):

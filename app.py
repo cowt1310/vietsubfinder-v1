@@ -51,9 +51,7 @@ def run_cli(args: argparse.Namespace) -> int:
         language=args.lang,
         use_kmeans_filter=args.kmeans,
         prefer_gpu=not args.cpu,
-        share_cpu=args.share_cpu,
         detector=args.detector,
-        text_alignment=args.align,
     )
 
     engine = SubtitleOCREngine(language=cfg.language, prefer_gpu=cfg.prefer_gpu)
@@ -117,15 +115,8 @@ def main() -> int:
         choices=["default", "original"],
         help="Bộ dò sub: default (bản Python) hoặc original (theo luật bản C++ gốc)",
     )
-    parser.add_argument(
-        "--align",
-        default="center",
-        choices=["center", "any"],
-        help="Vị trí chữ với --detector original: center (giữa màn hình) hoặc any (cả lệch trái, phải)",
-    )
     parser.add_argument("--kmeans", action="store_true", help="Bật lọc nền K-Means trước khi OCR")
     parser.add_argument("--cpu", action="store_true", help="Ép chạy bằng CPU thay vì GPU DirectML")
-    parser.add_argument("--share-cpu", action="store_true", help="Chỉ dùng khoảng nửa số nhân CPU để máy vẫn làm việc khác được")
     parser.add_argument("--top", type=float, default=0.72, help="Tỷ lệ cạnh trên vùng ROI (0.0 - 1.0)")
     parser.add_argument("--bottom", type=float, default=0.96, help="Tỷ lệ cạnh dưới vùng ROI (0.0 - 1.0)")
     parser.add_argument("--left", type=float, default=0.05, help="Tỷ lệ cạnh trái vùng ROI (0.0 - 1.0)")

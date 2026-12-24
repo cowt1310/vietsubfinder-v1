@@ -15,12 +15,10 @@ from vsf_core.gpu_detector import FixedShapeSessions
 from vsf_core.models import CandidateSegment, ScanConfig
 
 
-@pytest.mark.parametrize("cpus, normal, sharing", [(16, 8, 4), (12, 8, 3), (8, 7, 2), (4, 3, 1), (2, 1, 1), (1, 1, 1)])
-def test_sharing_uses_at_most_half_of_the_cores_for_scanning_and_reading_together(monkeypatch, cpus, normal, sharing):
+@pytest.mark.parametrize("cpus, workers", [(16, 8), (12, 8), (8, 7), (4, 3), (2, 1), (1, 1)])
+def test_one_core_stays_free_and_no_more_than_eight_are_taken(monkeypatch, cpus, workers):
     monkeypatch.setattr(os, "cpu_count", lambda: cpus)
-    assert workload.worker_count(share_cpu=False) == normal
-    assert workload.worker_count(share_cpu=True) == sharing
-    assert 2 * sharing <= max(2, cpus // 2)
+    assert workload.worker_count() == workers
 
 
 def test_lowering_the_priority_never_fails():
@@ -47,24 +45,22 @@ def test_processes_started_meanwhile_inherit_the_number_of_decoder_threads(monke
     assert os.environ[workload.DECODER_THREADS] == "3"
 
 
-@pytest.mark.parametrize("share", [False, True])
-def test_scan_takes_fewer_processes_when_it_shares_the_computer(monkeypatch, share):
+def test_long_scan_is_shared_out_among_processes(monkeypatch):
     monkeypatch.setattr(os, "cpu_count", lambda: 16)
     used = []
     monkeypatch.setattr(original_detector, "_scan_parallel", lambda *a: used.append(a[3]) or iter(()))
     monkeypatch.setattr(
         original_detector, "probe_video", lambda p: original_detector.VideoMetadata(str(p), 1280, 720, 25.0, 9000, 360_000)
     )
-    list(original_detector.iter_original_segments("a.mp4", ScanConfig(share_cpu=share)))
-    assert used == [4 if share else 8]
+    list(original_detector.iter_original_segments("a.mp4", ScanConfig()))
+    assert used == [8]
 
 
-@pytest.mark.parametrize("share", [False, True])
-def test_readers_run_with_low_priority_and_leave_the_image_library_as_it_was(monkeypatch, share):
+def test_readers_run_with_low_priority_and_leave_the_image_library_as_it_was(monkeypatch):
     monkeypatch.setattr(os, "cpu_count", lambda: 16)
     lowered, names, inside = set(), set(), []
     monkeypatch.setattr(workload, "lower_thread_priority", lambda: lowered.add(threading.current_thread().name))
-    gate = threading.Barrier(4 if share else 8, timeout=20)
+    gate = threading.Barrier(8, timeout=20)
 
     class Engine:
         def learn_overlays(self, image) -> None: ...
@@ -82,11 +78,11 @@ def test_readers_run_with_low_priority_and_leave_the_image_library_as_it_was(mon
     before = cv2.getNumThreads()
     cv2.setNumThreads(3)
     try:
-        assert len(list(pipeline._read_in_parallel(Engine(), iter(segments), overlay, ScanConfig(share_cpu=share)))) == 8
+        assert len(list(pipeline._read_in_parallel(Engine(), iter(segments), overlay, ScanConfig()))) == 8
         assert cv2.getNumThreads() == 3
     finally:
         cv2.setNumThreads(before)
-    assert len(names) == (4 if share else 8) and names <= lowered
+    assert len(names) == 8 and names <= lowered
     assert set(inside) == {1}
 
 

@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from vsf_core import workload
-from vsf_core.cleaner import strip_vietnamese_accents, vietnamese_cleanliness_score
+from vsf_core.cleaner import is_piece_of, strip_vietnamese_accents, vietnamese_cleanliness_score
 from vsf_core.detector import apply_kmeans_text_filter, iter_subtitle_segments
 from vsf_core.models import CandidateSegment, ScanConfig, SubtitleEntry, ms_to_srt_timestamp
 from vsf_core.ocr_engine import SubtitleOCREngine
@@ -23,9 +23,11 @@ from vsf_core.original_detector import iter_original_segments
 from vsf_core.stable_reader import LineRead, join_lines
 from vsf_core.static_overlay import StaticOverlay, learn_static_overlay
 from vsf_core.subtitle_layout import SubtitleLayout
+from vsf_core.vi_spelling import unknown_words
 from vsf_core.vision_cleaner import encode_crop_jpeg
 
 
+SURE_CHINESE = 0.8  # signs read with less confidence are often other ones
 APPEARING_MS = 400  # a line that is drawn from left to right is complete by then
 _NORM_RE = re.compile(r"[\s\W_]+", flags=re.UNICODE)
 
@@ -80,6 +82,34 @@ def _grows_into(entry: SubtitleEntry, text: str) -> bool:
         return False
     first, full = (strip_vietnamese_accents(normalize_for_compare(t)) for t in (entry.text, text))
     return len(first) >= 3 and full.startswith(first)
+
+
+def _same_line(entry: SubtitleEntry, piece: SubtitleEntry) -> bool:
+    """Whether the words can be those of one line, read twice."""
+    return are_texts_equivalent(entry.text, piece.text) or _grows_into(entry, piece.text) or is_piece_of(entry, piece)
+
+
+def _line_joined_or_left(text_a: str, text_b: str) -> bool:
+    """Whether one has a line of real words more: next to a long line, a short answer hardly changes the text."""
+    fewer, more = sorted((text_a.splitlines(), text_b.splitlines()), key=len)
+    if len(fewer) == len(more) or normalize_for_compare(text_a) == normalize_for_compare(text_b):
+        return False
+    new = [line for line in more if not any(are_texts_equivalent(line, known) for known in fewer)]
+    return any(unknown_words(line) == 0 for line in new)
+
+
+def _something_else_said(before: list[LineRead], now: list[LineRead]) -> bool:
+    """Whether the Chinese lines shown with two equal translations differ: then each is a subtitle of its own."""
+    return bool(before and now) and not any(_can_be_one_line(a, b) for a in before for b in now)
+
+
+def _can_be_one_line(a: LineRead, b: LineRead) -> bool:
+    """Whether two Chinese readings can be the same line, of which a bright scene may hide a part."""
+    shared = min(a.box[2], b.box[2]) - max(a.box[0], b.box[0])
+    if shared < 0.5 * min(a.box[2] - a.box[0], b.box[2] - b.box[0]):
+        return True  # one part of a line, and another
+    same = sum(m.size for m in SequenceMatcher(None, a.text, b.text, autojunk=False).get_matching_blocks())
+    return same > 0.5 * min(len(a.text), len(b.text))
 
 
 def merge_consecutive_subtitles(
@@ -237,21 +267,23 @@ def _read_in_parallel(
     segments: Iterator[CandidateSegment],
     overlay: Future[StaticOverlay | None],
     config: ScanConfig,
-) -> Iterator[tuple[CandidateSegment, tuple[str, float]]]:
+) -> Iterator[tuple[CandidateSegment, tuple[str, float, list[LineRead]]]]:
     """
     Read cues on several threads, each with single-threaded recognizers; the order stays the same.
-    `overlay` is known as soon as the first cue arrives.
+    `overlay` is known as soon as the first cue arrives. Gives text, confidence and the lines in Chinese.
     """
-    workers = workload.worker_count(config.share_cpu)
+    workers = workload.worker_count()
     pool = ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="vsf-read", initializer=lambda: workload.lower_thread_priority()
     )
     waiting: deque[tuple[CandidateSegment, Future[list[LineRead]]]] = deque()
     layout = SubtitleLayout()
 
-    def oldest() -> tuple[CandidateSegment, tuple[str, float]]:
+    def oldest() -> tuple[CandidateSegment, tuple[str, float, list[LineRead]]]:
         seg, job = waiting.popleft()
-        return seg, join_lines(layout.select(job.result()))
+        lines = job.result()
+        text, confidence = join_lines(layout.select([line for line in lines if not line.foreign]))
+        return seg, (text, confidence, [line for line in lines if line.foreign and line.confidence >= SURE_CHINESE])
 
     learned = False
     cv_threads = cv2.getNumThreads()
@@ -269,6 +301,7 @@ def _read_in_parallel(
                 config.min_ocr_confidence,
                 seg.above_bgr,
                 seg.letters,
+                seg.letters_above,
             )
             waiting.append((seg, job))
             while waiting and (waiting[0][1].done() or len(waiting) > 2 * workers):
@@ -346,15 +379,17 @@ def run_extraction_pipeline(
         )
 
     segments = _iter_in_background(detect(), stop_detector)
-    reads: Iterator[tuple[CandidateSegment, tuple[str, float] | None]] = ((seg, None) for seg in segments)
+    reads: Iterator[tuple[CandidateSegment, tuple[str, float, list[LineRead]] | None]] = ((seg, None) for seg in segments)
     if read_stable_cues:
         reads = _read_in_parallel(engine, segments, overlay, config)
     longest_ms = 0  # detector "original": how long the piece whose text the last entry has was on screen
     unbroken = True  # detector "original": the letters of the last entry have stayed on screen until this segment
+    chinese: list[LineRead] = []  # detector "original": last seen below the last entry
     for seg, cue_read in reads:
         if should_cancel and should_cancel():
             break
         unbroken = unbroken and seg.continues
+        foreign: list[LineRead] = []
 
         raw_color = seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
         if config.language == "images_only":
@@ -362,7 +397,7 @@ def run_extraction_pipeline(
             text = f"[Sub_{img_counter:04d}]"
             conf = 1.0
         elif cue_read is not None:
-            text, conf = cue_read
+            text, conf, foreign = cue_read
             if not text:
                 continue
         else:
@@ -393,7 +428,10 @@ def run_extraction_pipeline(
             and config.language != "images_only"
             # The original rules find the exact frames, so a short gap means that the line was really shown twice
             and (
-                unbroken and (are_texts_equivalent(results[-1].text, text) or _grows_into(results[-1], text))
+                unbroken
+                and _same_line(results[-1], SubtitleEntry(0, seg.start_ms, seg.end_ms, text, conf))
+                and not _something_else_said(chinese, foreign)
+                and not _line_joined_or_left(results[-1].text, text)
                 if original
                 else (seg.start_ms - results[-1].end_ms) <= config.merge_gap_ms
                 and are_texts_equivalent(results[-1].text, text)
@@ -439,7 +477,9 @@ def run_extraction_pipeline(
                 _save_image_unicode_safe(img_file, seg.frame_crop_bgr)
             if on_entry_added:
                 on_entry_added(entry)
+            chinese = []
         unbroken = True
+        chinese = foreign or chinese
 
     return results
 

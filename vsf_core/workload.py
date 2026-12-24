@@ -1,9 +1,8 @@
 """
 How much of the computer a scan uses.
 
-Scanning and reading run at the same time, each on several cores. They always run with a lower
-priority than normal programs, so what the user does goes first; with `share_cpu` they also use
-only about half of the cores (cooler, quieter, and slower).
+Scanning and reading run at the same time, each on several cores, with a lower priority than normal
+programs, so what the user does goes first.
 """
 
 from __future__ import annotations
@@ -20,10 +19,9 @@ _BELOW_NORMAL_PROCESS = 0x4000  # BELOW_NORMAL_PRIORITY_CLASS
 _BELOW_NORMAL_THREAD = -1  # THREAD_PRIORITY_BELOW_NORMAL
 
 
-def worker_count(share_cpu: bool = False) -> int:
+def worker_count() -> int:
     """Processes that scan, and also threads that read: both kinds work at the same time."""
-    cpus = os.cpu_count() or 2
-    return max(1, min(MAX_WORKERS, cpus // 4 if share_cpu else cpus - 1))
+    return max(1, min(MAX_WORKERS, (os.cpu_count() or 2) - 1))
 
 
 def lower_process_priority() -> None:

@@ -5,7 +5,7 @@ Measures where a scan spends the computer: decoder threads, detector sessions, r
 
 Prints one line per measurement: wall seconds, and "busy", the core seconds the whole computer worked
 meanwhile (other programs included, so leave it alone). Reads the video only and writes nothing.
---full also scans and reads the range the way the program does, with and without sharing the computer.
+--full also scans and reads the range the way the program does.
 """
 
 from __future__ import annotations
@@ -142,17 +142,12 @@ def bench_recognizers(provider: str) -> None:
 
 
 def bench_full(video: str, config: ScanConfig) -> None:
-    from dataclasses import replace
-
     from vsf_core.pipeline import run_extraction_pipeline
 
-    rows = []
-    for share in (False, True):
-        engine = SubtitleOCREngine("vi")
-        with Measure(f"scan and read, share_cpu={share}"):
-            entries = run_extraction_pipeline(video, replace(config, share_cpu=share), engine)
-        rows.append([(e.start_ms, e.end_ms, e.text) for e in entries])
-    print("   rows:", len(rows[0]), "| identical:", rows[0] == rows[1])
+    engine = SubtitleOCREngine("vi")
+    with Measure("scan and read"):
+        entries = run_extraction_pipeline(video, config, engine)
+    print("   rows:", len(entries))
 
 
 def main() -> None:

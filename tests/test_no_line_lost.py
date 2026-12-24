@@ -43,9 +43,11 @@ def test_the_same_line_shown_twice_stays_two_lines(gap: int) -> None:
 
 
 @pytest.mark.parametrize("gap", [0, 1, 42])
-def test_pieces_of_one_line_are_joined(gap: int) -> None:
+def test_pieces_of_one_line_are_joined_only_when_asked_for(gap: int) -> None:
     rows = [_row(1000, 2000, "Ông ta không dám lên nữa đâu"), _row(2000 + gap, 4000, "Ông tà không dám lên nữa đâu")]
-    assert [(e.start_ms, e.end_ms) for e in clean_subtitles_offline(rows).entries] == [(1000, 4000)]
+    joined = clean_subtitles_offline(rows, CleanOptions(merge_duplicates=True))
+    assert [(e.start_ms, e.end_ms) for e in joined.entries] == [(1000, 4000)]
+    assert [(e.start_ms, e.end_ms) for e in clean_subtitles_offline(rows).entries] == [(1000, 2000), (2000 + gap, 4000)]
 
 
 @pytest.mark.parametrize(
@@ -54,9 +56,10 @@ def test_pieces_of_one_line_are_joined(gap: int) -> None:
      ("Mười ba năm", "Mười hai năm"), ("Thuộc...", "Thuộc hạ...")],
 )
 def test_different_clear_lines_are_never_joined(first: str, second: str) -> None:
+    options = CleanOptions(merge_duplicates=True, max_merge_gap_ms=1500)
     for gap in (0, 200):
         rows = [_row(1000, 2000, first), _row(2000 + gap, 4000, second)]
-        assert [e.text for e in clean_subtitles_offline(rows, CleanOptions(max_merge_gap_ms=1500)).entries] == [first, second]
+        assert [e.text for e in clean_subtitles_offline(rows, options).entries] == [first, second]
 
 
 def test_short_number_line_is_not_junk() -> None:
@@ -223,6 +226,23 @@ def test_doubtful_line_keeps_its_confidence_when_the_ai_answer_is_refused(monkey
     assert rep.changes[0].reason.startswith("Nghi ngờ")
 
 
+@pytest.mark.parametrize("mode", ["hybrid", "vision_all", "text_only"])
+@pytest.mark.parametrize("gap", [0, 40, 400])
+@pytest.mark.parametrize("conf", [1.0, 0.99, 0.8])
+def test_the_ai_may_not_join_two_equal_lines(monkeypatch, mode, gap, conf) -> None:
+    line = "Muốn đi khắp tứ đại Tiên Vực"
+    rows = [_row(1000, 2240, line, conf, _crop()), _row(2240 + gap, 3500, line, conf, _crop())]
+
+    def only_the_first(*a, **k):
+        return [{"id": 1, "text": line, "drop": False}, {"id": 2, "text": "", "drop": True}]
+
+    monkeypatch.setattr(ai, "_call_gemini_batch", only_the_first)
+    monkeypatch.setattr(vision, "_call_gemini_batch", only_the_first)
+    cfg = AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0)
+    rep = vision.proofread_subtitles_with_hybrid_vision(clean_subtitles_offline(rows).entries, cfg, mode=mode)
+    assert [(e.start_ms, e.end_ms, e.text) for e in rep.entries] == [(r.start_ms, r.end_ms, line) for r in rows]
+
+
 def test_certain_lines_are_not_sent_to_the_text_ai(monkeypatch) -> None:
     rows = [
         _row(0, 1000, "Ta đến rồi", 1.0, _crop()),
@@ -256,9 +276,16 @@ def test_safety_net_brings_back_clear_lines_that_a_report_lost() -> None:
     assert any("3 câu" in w for w in rescued.warnings)
 
 
+def test_safety_net_brings_back_the_second_of_two_equal_lines_that_touch() -> None:
+    rows = [_row(1000, 2240, "Muốn đi khắp tứ đại Tiên Vực"), _row(2240, 3240, "Muốn đi khắp tứ đại Tiên Vực")]
+    report = clean_subtitles_offline(rows)
+    del report.entries[1]
+    assert [(e.start_ms, e.end_ms) for e in rescue_lost_lines(rows, report).entries] == [(1000, 2240), (2240, 3240)]
+
+
 def test_removed_and_joined_lines_can_be_restored() -> None:
     rows = [_row(0, 100, "_/-_", 0.4), _row(1000, 2000, "Nhận lỗi"), _row(2020, 3000, "Nhận lỗi")]
-    report = clean_subtitles_offline(rows)
+    report = clean_subtitles_offline(rows, CleanOptions(merge_duplicates=True))
     assert len(report.entries) == 1
     for change in [c for c in report.changes if c.action in ("removed", "merged")]:
         restore_change(report, change)
@@ -294,6 +321,8 @@ def dialog(monkeypatch):
 def test_old_saved_gap_of_1500_ms_is_not_used_any_more(dialog) -> None:
     make, settings, _ = dialog
     d = make([_row(1000, 2000, "Nhận lỗi"), _row(2120, 3000, "Nhận lỗi")])
+    d.chk_merge_dups.setChecked(True)
+    d.on_run_offline()
     assert len(d.cleaned_entries) == 2
     d.spin_merge_gap.setValue(500)  # his own choice is remembered
     d.on_run_offline()

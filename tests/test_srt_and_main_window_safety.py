@@ -169,31 +169,18 @@ def test_original_rules_checkbox_selects_detector(tmp_path: Path, monkeypatch: p
         win.on_start_scan()  # Vietnamese is preselected: the rules of the original are the default
         assert not win.spin_sample_fps.isEnabled()
         win.chk_original_rules.setChecked(False)
-        assert win.spin_sample_fps.isEnabled() and not win.chk_any_alignment.isEnabled()
+        assert win.spin_sample_fps.isEnabled()
         win.on_start_scan()
         assert [c.detector for c in configs] == ["original", "default"]
-
-        win.chk_original_rules.setChecked(True)
-        win.chk_any_alignment.setChecked(True)
-        win.on_start_scan()
-        assert [c.text_alignment for c in configs] == ["center", "center", "any"]
     finally:
         win.close()
 
 
-def test_sharing_the_computer_is_a_choice_in_the_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_window_says_which_part_of_the_work_the_graphics_card_takes() -> None:
     app = QApplication.instance() or QApplication([])
     assert app is not None
     win = MainWindow()
     try:
-        configs = []
-        monkeypatch.setattr(mw_mod, "ExtractionWorker", lambda path, cfg, *a, **k: configs.append(cfg))
-        monkeypatch.setattr(win, "_start_worker", lambda worker: None)
-        win._video_meta = VideoMetadata(str(tmp_path / "film.mp4"), 1920, 1080, 25.0, 100, 4000)
-        win.on_start_scan()
-        win.chk_share_cpu.setChecked(True)
-        win.on_start_scan()
-        assert [c.share_cpu for c in configs] == [False, True]
-        assert "CPU" in win.chk_use_gpu.toolTip()  # says which part of the work the graphics card takes
+        assert "CPU" in win.chk_use_gpu.toolTip()
     finally:
         win.close()

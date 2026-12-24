@@ -73,11 +73,6 @@ class OriginalRules:
     luminance_line_error: float = 0.3
     max_luminance_down: int = 20
     max_luminance_up: int = 40
-    alignment: str = "center"  # or "any": text may stand left or right, and more of the scene passes for text
-
-    def __post_init__(self) -> None:
-        if self.alignment not in ("center", "any"):
-            raise ValueError(f"Unknown text alignment: {self.alignment}")
 
 
 @dataclass(slots=True)
@@ -285,9 +280,6 @@ def _filter_row_runs(
     off2_max = 2 * int(rules.text_centre_offset * rules.frame_w)
     centre2, centre = width - 1, (width - 1) // 2
     nothing: tuple[list[int], list[int]] = ([], [])
-    if rules.alignment == "any":
-        points = sum([edge_count[e + 1] - edge_count[b] for b, e in zip(lb, le)])
-        return (lb, le) if points >= rules.min_points_number else nothing
 
     def drop(i: int) -> None:
         del lb[i], le[i]
@@ -495,8 +487,6 @@ def analyse_image(text: np.ndarray, luma: np.ndarray | None, rules: OriginalRule
     lb, le = _runs(text[k * seg_h : (k + 1) * seg_h].any(axis=0))
     min_len = int(rules.min_text_len * w)
     filled = sum(le) - sum(lb) + len(lb)
-    if rules.alignment == "any":
-        return filled > min_len
     while len(lb) > 1:
         if filled < min_len:
             return False
@@ -723,7 +713,7 @@ class _FrameSource:
         self._shown_until = 0
         self.decoded = 0
         self.pos_ms = self._start_ms  # of the last frame handed out
-        self._tracker = LetterTracker(round(meta.height * scale), scale, self.above, config.text_alignment == "any")
+        self._tracker = LetterTracker(round(meta.height * scale), scale, self.above)
         self._waiting: deque[tuple[int, int, np.ndarray]] = deque()  # number, moment, crop
         self._texts: deque[TrackedText] = deque()
         self._text: TrackedText | None = None
@@ -1085,9 +1075,7 @@ def _scan_range(
     moment is complete.
     """
     scale = min(1.0, MAX_WORK_WIDTH / max(1, meta.width), MAX_WORK_HEIGHT / max(1, meta.height))
-    rules = OriginalRules(
-        frame_w=round(meta.width * scale), frame_h=round(meta.height * scale), alignment=config.text_alignment
-    )
+    rules = OriginalRules(frame_w=round(meta.width * scale), frame_h=round(meta.height * scale))
     scan_start = max(0, config.start_ms)
     scan_end = meta.duration_ms if config.end_ms <= 0 else min(meta.duration_ms or config.end_ms, config.end_ms)
     total_ms = max(1, scan_end - scan_start)
@@ -1116,7 +1104,7 @@ def _scan_range(
     ) -> CandidateSegment:
         nonlocal last_end_ms
         seen_until = max(last_end_ms, last_text.seen_until_ms if last_text is not None else -1)
-        continues = continues or (seen_until >= 0 and start - seen_until <= 1500.0 / meta.fps)
+        continues = continues or (seen_until >= 0 and start - seen_until <= 500.0 / meta.fps)  # no frame without it
         last_end_ms = end
         above, crop = source.above, raw[source.above :]
         return CandidateSegment(
@@ -1141,7 +1129,8 @@ def _scan_range(
             text = source.take_text()
             if text is None or (last_start_ms is not None and max(text.start_ms, source.pos_ms) >= last_start_ms):
                 break
-            yield segment(text.raw, text.darkest, text.start_ms, text.end_ms, letters=text.letters)
+            strokes = {"letters": text.letters, "letters_above": text.letters_above}
+            yield segment(text.raw, text.darkest, text.start_ms, text.end_ms, **strokes)
             last_text = text
         if progress_cb and not cancelled:
             progress_cb(total_ms, total_ms, source.decoded / max(1e-3, time.perf_counter() - t0))
@@ -1358,8 +1347,8 @@ def _scan_parallel(
     starts = list(range(begin, scan_end, CHUNK_MS))
     ctx = multiprocessing.get_context("spawn")  # the only method on Windows, and safe next to Qt threads
     cancel, done_ms = ctx.Event(), ctx.Array("q", len(starts))
-    # Each process has its own decoder; together they may use all cores, or one each when sharing the computer
-    decoders = 1 if config.share_cpu else max(1, (os.cpu_count() or 2) // processes)
+    # Each process has its own decoder; together they use all cores
+    decoders = max(1, (os.cpu_count() or 2) // processes)
     pool = ProcessPoolExecutor(processes, mp_context=ctx, initializer=_init_worker, initargs=(cancel, done_ms, overlay))
     t0 = time.perf_counter()
 
@@ -1415,8 +1404,6 @@ def iter_original_segments(
     meta = probe_video(video_path)
     scan_end = meta.duration_ms if config.end_ms <= 0 else min(meta.duration_ms or config.end_ms, config.end_ms)
     processes = _scan_processes()
-    if config.share_cpu:
-        processes = min(processes, workload.worker_count(share_cpu=True))
     if processes > 1 and scan_end - max(0, config.start_ms) > 2 * CHUNK_MS:
         yield from _scan_parallel(meta, config, scan_end, processes, progress_cb, should_cancel, overlay)
     else:

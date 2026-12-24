@@ -408,7 +408,7 @@ class MainWindow(QMainWindow):
         self.chk_use_gpu.setToolTip(
             "Card đồ họa lo phần tìm vị trí chữ trong ảnh (phần nặng nhất khi nhận diện).\n"
             "Giải mã video, so từng khung hình và đọc chữ tiếng Việt vẫn chạy bằng CPU,\n"
-            "nên khi quét CPU vẫn lên cao. Muốn CPU nhẹ hơn: tích ô \"Nhường máy cho việc khác\"."
+            "nên khi quét CPU vẫn lên cao. Chương trình khác luôn được ưu tiên trước."
         )
 
         self.chk_kmeans = QCheckBox("Lọc nền K-Means (Nền rối)")
@@ -429,29 +429,11 @@ class MainWindow(QMainWindow):
             "Nên bật cho phim sub tiếng Việt: ít sót, ít rác và nhanh hơn cách dò cũ. Bỏ tích để dùng cách dò cũ.\n"
             "Chỉ nhận chữ đứng yên ít nhất 8 khung hình và nằm giữa màn hình, giống VideoSubFinder gốc.\n"
             "Ít rác hơn và không cắt đôi câu dài, nhưng xét mọi khung hình nên không dùng ô Lấy mẫu (FPS).\n"
-            "Tiếng Việt: tự bỏ dòng chữ Trung và watermark mờ. Sub lệch trái/phải: tích thêm ô bên dưới."
+            "Tiếng Việt: tự bỏ dòng chữ Trung và watermark mờ."
         )
         self.chk_original_rules.toggled.connect(self.spin_sample_fps.setDisabled)
         checks_grid.addWidget(self.chk_original_rules, 1, 1)
 
-        self.chk_any_alignment = QCheckBox("Sub nằm lệch trái hoặc phải")
-        self.chk_any_alignment.setChecked(False)
-        self.chk_any_alignment.setEnabled(False)
-        self.chk_any_alignment.setToolTip(
-            "Chỉ dùng cùng luật bản gốc: nhận cả chữ không nằm giữa màn hình.\n"
-            "Phim có sub ở giữa thì để trống ô này, vì bật lên sẽ quét lâu hơn và nhiều rác hơn."
-        )
-        self.chk_original_rules.toggled.connect(self.chk_any_alignment.setEnabled)
-        checks_grid.addWidget(self.chk_any_alignment, 2, 1)
-
-        self.chk_share_cpu = QCheckBox("Nhường máy cho việc khác")
-        self.chk_share_cpu.setChecked(False)
-        self.chk_share_cpu.setToolTip(
-            "Tích khi vừa quét vừa chơi game hoặc làm việc khác: chỉ dùng khoảng 50% CPU, máy mát hơn, quét lâu hơn.\n"
-            "Để trống: quét nhanh nhất. Chương trình khác vẫn luôn được ưu tiên trước. Kết quả hai cách như nhau.\n"
-            "Chỉ có tác dụng khi dò sub theo luật bản gốc."
-        )
-        checks_grid.addWidget(self.chk_share_cpu, 2, 0)
         # Measured on Vietnamese films only, so other languages start with the old detector
         self.combo_lang.currentIndexChanged.connect(
             lambda _: self.chk_original_rules.setChecked(self.combo_lang.currentData() == "vi")
@@ -517,7 +499,7 @@ class MainWindow(QMainWindow):
         self.btn_clean_subs.setIcon(get_icon("sparkles", "#FFFFFF", 15))
         self.btn_clean_subs.setIconSize(QSize(15, 15))
         self.btn_clean_subs.setEnabled(False)
-        self.btn_clean_subs.setToolTip("Lọc dòng rác OCR, gộp câu trùng và chuẩn hóa bằng Hybrid AI Vision")
+        self.btn_clean_subs.setToolTip("Lọc dòng rác OCR và chuẩn hóa bằng Hybrid AI Vision")
         self.btn_clean_subs.clicked.connect(self.on_open_cleaner_dialog)
 
         self.btn_review_subs = QPushButton(" Đối chiếu ảnh")
@@ -630,8 +612,6 @@ class MainWindow(QMainWindow):
             self.chk_kmeans,
             self.chk_save_imgs,
             self.chk_original_rules,
-            self.chk_any_alignment,
-            self.chk_share_cpu,
             self.btn_start,
             self.btn_stop,
             self.btn_clean_subs,
@@ -841,10 +821,8 @@ class MainWindow(QMainWindow):
             use_kmeans_filter=self.chk_kmeans.isChecked(),
             min_ocr_confidence=float(self.spin_conf.value()),
             prefer_gpu=self.chk_use_gpu.isChecked(),
-            share_cpu=self.chk_share_cpu.isChecked(),
             save_images_dir=save_imgs_dir,
             detector="original" if self.chk_original_rules.isChecked() else "default",
-            text_alignment="any" if self.chk_any_alignment.isChecked() else "center",
         )
 
         self.progress_bar.setValue(0)

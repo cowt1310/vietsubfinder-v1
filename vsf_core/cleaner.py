@@ -30,9 +30,10 @@ class CleanOptions:
     min_preserve_gibberish_ms: int = 250  # Never auto-delete >=250ms cues purely for OCR gibberish
     preserve_gibberish_for_vision: bool = False
     strip_noise_chars: bool = True
-    merge_duplicates: bool = True
-    # One frame at 24 fps. The scanner may cut one line in pieces that touch, but the shortest pause between
-    # two separate lines with the same words was 120 ms in eight episodes with manual subtitles.
+    # Off: the scan already joins what it cut in two (it sees whether the letters stayed on screen). Two equal
+    # lines that are left were said one after the other, and each needs its own time.
+    merge_duplicates: bool = False
+    # One frame at 24 fps, for the subtitles of other programs that cut a line in pieces
     max_merge_gap_ms: int = 60
     merge_similarity: float = 0.72
 
@@ -338,8 +339,9 @@ def _are_fuzzy_duplicates(text_a: str, text_b: str, threshold: float) -> bool:
     return SequenceMatcher(None, na, nb).ratio() >= threshold
 
 
-def _is_piece_of(prev: SubtitleEntry, cur: SubtitleEntry, options: CleanOptions) -> bool:
+def is_piece_of(prev: SubtitleEntry, cur: SubtitleEntry, options: CleanOptions | None = None) -> bool:
     """True when `cur` is the rest of the line `prev` that was cut in two, not a line of its own."""
+    options = options or CleanOptions()
     if cur.start_ms - prev.end_ms > options.max_merge_gap_ms:
         return False  # the screen was empty in between
     na, nb = _normalize_accent_free(prev.text), _normalize_accent_free(cur.text)
@@ -389,7 +391,12 @@ def rescue_lost_lines(original: list[SubtitleEntry], report: CleanReport) -> Cle
     for line in original:
         if line.start_ms in removed_on_purpose or not read_clearly(line.text, line.confidence):
             continue
-        near = [i for i in range(*_span(starts, line.start_ms)) if line.start_ms <= max(report.entries[i].end_ms, starts[i])]
+        # An equal line that ends where this one begins is another line
+        near = [
+            i
+            for i in range(*_span(starts, line.start_ms))
+            if line.start_ms == starts[i] or line.start_ms < report.entries[i].end_ms
+        ]
         if any(_represents(report.entries[i].text, line.text) for i in near):
             continue
         replaced.update(i for i in near if starts[i] == line.start_ms)
@@ -552,7 +559,7 @@ def clean_subtitles_offline(
     group_suspects: list[str] = []
 
     for cur_entry, cur_orig, cur_suspect in stage1_entries:
-        if opts.merge_duplicates and final_entries and _is_piece_of(final_entries[-1], cur_entry, opts):
+        if opts.merge_duplicates and final_entries and is_piece_of(final_entries[-1], cur_entry, opts):
             prev = final_entries[-1]
             winner = _pick_cleaner_entry(prev, cur_entry)
             prev.end_ms = max(prev.end_ms, cur_entry.end_ms)

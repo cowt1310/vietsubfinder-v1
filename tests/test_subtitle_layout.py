@@ -54,3 +54,12 @@ def test_side_by_side_position_counts_only_when_subtitles_are_centred():
     for i in range(MIN_LINES):
         layout.select([_line("Đi thôi nào", (100, 190, 300 + 60 * (i % 12), 268))])  # left-aligned
     assert layout.select([_line("Ừ", (100, 190, 160, 268), 0.5)])
+
+
+def test_short_answer_right_above_or_below_another_line_stays_even_if_no_line_stood_there_before():
+    layout = _centred_film()
+    long = _line("- Bọn họ cũng đừng hòng", (500, 190, 1220, 268))
+    for box in ((815, 100, 905, 176), (500, 102, 590, 178), (830, 280, 890, 356)):  # same middle, same left side, below
+        assert len(layout.select([_line("- Ừ", box, 0.7), long])) == 2
+    for box in ((850, 150, 866, 170), (1300, 100, 1390, 176), (815, -90, 905, -14)):  # small, on the side, far up
+        assert layout.select([_line("ở", box, 0.7), long]) == [long]

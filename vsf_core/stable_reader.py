@@ -50,6 +50,14 @@ class LineRead:
     confidence: float
     box: Box = (0, 0, 0, 0)
     log_probs: np.ndarray | None = field(default=None, repr=False, compare=False)  # of the recognizer
+    foreign: bool = False  # Chinese, Japanese or Korean: no part of the subtitle, but it changes when the speaker goes on
+
+
+def original_lines(foreign: list[LineRead], lines: list[LineRead]) -> list[LineRead]:
+    """Those of `foreign`, each text once, that can be what `lines` translate: smaller ones are pieces of the scene."""
+    heights = [line.box[3] - line.box[1] for line in lines]
+    least = 0.6 * min(heights, default=0)
+    return list({line.text: line for line in foreign if line.box[3] - line.box[1] >= least}.values())
 
 
 def remove_border_background(bgr: np.ndarray) -> np.ndarray:
@@ -134,7 +142,7 @@ def _variations(line: np.ndarray) -> list[np.ndarray]:
 
 
 def _single_rows(ink: np.ndarray, top: int, bottom: int) -> list[tuple[int, int]]:
-    """Split two rows that touch: hardly anything is between them, while the middle of one row is full of letters."""
+    """Split rows that touch: hardly anything is between them, while the middle of one row is full of letters."""
     height = bottom - top
     first, last = top + round(0.3 * height), top + round(0.7 * height)
     if not top < first < last < bottom:
@@ -142,8 +150,27 @@ def _single_rows(ink: np.ndarray, top: int, bottom: int) -> list[tuple[int, int]
     low = ink[first:last].min()
     if low > 0.1 * min(ink[top:first].max(), ink[last:bottom].max()):
         return [(top, bottom)]
-    middle = first + int(np.flatnonzero(ink[first:last] == low).mean())
-    return [(top, middle), (middle, bottom)]
+    valleys = np.split(lowest := np.flatnonzero(ink[first:last] == low), np.flatnonzero(np.diff(lowest) > 1) + 1)
+    middle = first + int(min((v.mean() for v in valleys), key=lambda at: abs(at - 0.5 * (last - first))))
+    return _single_rows(ink, top, middle) + _single_rows(ink, middle, bottom)
+
+
+def _with_accents(parts: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Join accents and dots, which stand a few pixels above and below their letters, with the row they belong to."""
+    parts = list(parts)
+    while True:
+        gaps = []
+        for i, j in zip(range(len(parts) - 1), range(1, len(parts))):
+            small, large = sorted(bottom - top for top, bottom in (parts[i], parts[j]))
+            gap = parts[j][0] - parts[i][1]
+            # What begins at the edge may be the rest of a line that the region cuts
+            cut = parts[i][0] == 0 and parts[i][1] == small
+            if small < (0.3 if cut else 0.6) * large and gap <= 0.2 * large:
+                gaps.append((gap, i))
+        if not gaps:
+            return parts
+        _, i = min(gaps)
+        parts[i : i + 2] = [(parts[i][0], parts[i + 1][1])]
 
 
 def rows_of_letters(letters: np.ndarray, shape: tuple[int, ...]) -> list[Box]:
@@ -151,14 +178,9 @@ def rows_of_letters(letters: np.ndarray, shape: tuple[int, ...]) -> list[Box]:
     height, width = letters.shape
     across, down = shape[1] / width, shape[0] / height
     ink = np.count_nonzero(letters, axis=1)
-    filled = ink > 0
-    # Accents stand a few pixels above and below their letters
-    joined = cv2.morphologyEx(
-        filled.astype(np.uint8).reshape(-1, 1), cv2.MORPH_CLOSE, np.ones((2 * round(0.02 * height) + 1, 1), np.uint8)
-    )
-    edges = np.flatnonzero(np.diff(np.concatenate([[0], joined.ravel(), [0]])))
+    edges = np.flatnonzero(np.diff(np.concatenate([[False], ink > 0, [False]])))
     boxes = []
-    rows = [part for a, b in zip(edges[::2], edges[1::2]) for part in _single_rows(ink, int(a), int(b))]
+    rows = _with_accents([part for a, b in zip(edges[::2], edges[1::2]) for part in _single_rows(ink, int(a), int(b))])
     for (top, bottom), (_, above), (below, _) in zip(rows, [(0, 0), *rows], [*rows[1:], (height, height)]):
         columns = np.flatnonzero(letters[top:bottom].any(axis=0))
         pad = 0.25 * (bottom - top)
@@ -170,6 +192,17 @@ def rows_of_letters(letters: np.ndarray, shape: tuple[int, ...]) -> list[Box]:
         y1, y2 = max(above, top - pad) * down, min(below, bottom + pad) * down
         boxes.append((max(0, int(x1)), max(0, int(y1)), min(shape[1], round(x2)), min(shape[0], round(y2))))
     return boxes
+
+
+def _with_overlooked(rows: list[Box], seen: list[Box]) -> list[Box]:
+    """`rows` and those of `seen` that none of them covers from end to end: short words escape the text detector."""
+    for box in seen:
+        covered = [r for r in rows if _shared(r[1], r[3], box[1], box[3]) > 0.5]
+        width = sum(max(0, min(r[2], box[2]) - max(r[0], box[0])) for r in covered)
+        if width < 0.85 * (box[2] - box[0]):
+            inside = [r for r in covered if r[0] < box[2] and r[2] > box[0]]
+            rows = [r for r in rows if r not in inside] + [box]
+    return rows
 
 
 def _is_cjk(ch: str) -> bool:
@@ -293,6 +326,28 @@ def _without_scraps(lines: list[LineRead]) -> list[LineRead]:
     ]
 
 
+def place_of(line: LineRead) -> tuple[float, float, float]:
+    """Middle x, middle y and height."""
+    x1, y1, x2, y2 = line.box
+    return (x1 + x2) / 2, (y1 + y2) / 2, float(y2 - y1)
+
+
+def is_answer_beside(line: LineRead, other: LineRead) -> bool:
+    """
+    Whether one or two letters can be what the second speaker of a dialogue says: written like the beginning of
+    a sentence, right above or below the other line, as high, with the same middle or left side.
+    """
+    first = next((c for c in line.text if c.isalpha()), "")
+    if not (line.text.startswith("-") or first.isupper()):
+        return False
+    (x, y, height), (x_other, y_other, height_other) = place_of(line), place_of(other)
+    return (
+        0.6 <= height / max(1.0, height_other) <= 1.6
+        and 0.5 * height_other <= abs(y - y_other) <= 1.6 * height_other
+        and (abs(x - x_other) <= height_other or abs(line.box[0] - other.box[0]) <= 0.5 * height_other)
+    )
+
+
 def merge_lines(lines: list[LineRead]) -> list[LineRead]:
     """Keep the best reading where several cover the same place; top to bottom, left to right."""
     kept: list[LineRead] = []
@@ -309,10 +364,14 @@ def merge_lines(lines: list[LineRead]) -> list[LineRead]:
             kept.append(line)
     if any(line.confidence > DOUBTFUL_CONFIDENCE for line in kept):
         kept = _without_scraps(kept)
-        # Nobody puts one or two letters on a row of their own next to a real line
+        # One or two letters beside a real line are its last word, or a short answer on the line above or below it
         real = [k for k in kept if len(letters_of(k.text)) > 2]
         kept = [
-            k for k in kept if not real or any(_shared(k.box[1], k.box[3], r.box[1], r.box[3]) > 0.5 for r in real)
+            k
+            for k in kept
+            if not real
+            or any(_shared(k.box[1], k.box[3], r.box[1], r.box[3]) > 0.5 for r in real)
+            or (k.confidence > DOUBTFUL_CONFIDENCE and any(is_answer_beside(k, r) for r in real))
         ]
     return sorted(kept, key=lambda r: (r.box[1] + r.box[3], r.box[0]))
 
@@ -323,7 +382,9 @@ def join_lines(lines: list[LineRead]) -> tuple[str, float]:
         return "", 0.0
     rows: list[list[LineRead]] = []
     for line in lines:
-        if rows and _shared(line.box[1], line.box[3], rows[-1][-1].box[1], rows[-1][-1].box[3]) > 0.5:
+        x1, y1, x2, y2 = line.box
+        same_height = rows and _shared(y1, y2, rows[-1][-1].box[1], rows[-1][-1].box[3]) > 0.5
+        if same_height and all(_shared(x1, x2, part.box[0], part.box[2]) < 0.5 for part in rows[-1]):
             rows[-1].append(line)
         else:
             rows.append([line])
@@ -435,23 +496,32 @@ class StableCueReader:
         min_confidence: float,
         above: tuple[np.ndarray, np.ndarray] | None = None,
         letters: np.ndarray | None = None,
+        letters_above: np.ndarray | None = None,
     ) -> list[LineRead]:
         """
-        The Vietnamese lines of a cue, top to bottom; none means that it is no subtitle.
+        The Vietnamese lines of a cue, top to bottom; none means that it is no subtitle. After them come the
+        lines in Chinese, Japanese or Korean, marked as `foreign`.
 
         `above`: (raw, darkest) of what is right above the region; a line there has a negative y.
         `letters`: where strokes of letters were seen (any scale); no such place stays unread.
+        `letters_above`: the same (and same scale) for lines of this cue above the region.
         """
+        foreign = self._local.foreign = []  # filled by _read_row
         rows = [] if letters is None else rows_of_letters(letters, raw.shape)
         known = self._read_rows(rows, raw, darkest, min_confidence)
         lines = known or self._read_region(raw, darkest, min_confidence)
         if letters is not None and not known:
             lines = self._read_overlooked(lines, letters, raw, darkest, min_confidence)
-        if known and rows[0][1] > 1.5 * (rows[0][3] - rows[0][1]):
+        seen_above = letters_above is not None and letters_above.any()
+        if known and rows[0][1] > 1.5 * (rows[0][3] - rows[0][1]) and not seen_above:
             above = None  # one more line would still fit into the region
         if above is not None:
-            lines = self._read_above(lines, raw, darkest, above, min_confidence)
-        return _without_cut_signs(lines, raw.shape[1])
+            strokes = None
+            if letters_above is not None and (seen_above or letters[:2].any()):  # the edge cuts or touches a line
+                strokes = np.vstack([letters_above, letters])
+            lines = self._read_above(lines, raw, darkest, above, min_confidence, strokes)
+        lines = _without_cut_signs(lines, raw.shape[1])
+        return lines + original_lines(foreign, lines)
 
     def _read_rows(
         self, rows: list[Box], raw: np.ndarray, darkest: np.ndarray, min_confidence: float
@@ -498,18 +568,22 @@ class StableCueReader:
         darkest: np.ndarray,
         above: tuple[np.ndarray, np.ndarray],
         min_confidence: float,
+        strokes: np.ndarray | None,
     ) -> list[LineRead]:
         """
         Add the lines of the same subtitle that lie above the region or are cut by its edge.
 
         A subtitle of two or three lines grows upwards, out of a region that fits one line. What stands above
         belongs to it when it follows closely, has the same height and the same middle or left side.
+        `strokes`: of all its letters, for the picture above and that of the region together.
         """
-        if np.count_nonzero(above[1].max(axis=2) >= FAINT) < 100:
+        if strokes is None and np.count_nonzero(above[1].max(axis=2) >= FAINT) < 100:
             return lines
         edge, width = above[0].shape[0], raw.shape[1]
         whole_raw, whole = np.vstack([above[0], raw]), np.vstack([above[1], darkest])
         rows = self._find_rows(keep_bright(remove_border_background(whole)), 0, whole.shape)
+        if strokes is not None:
+            rows = _with_overlooked(rows, [r for r in rows_of_letters(strokes, whole.shape) if r[1] < edge])
         central = [r for r in rows if abs(r[0] + r[2] - width) <= 0.2 * width]
         inside = [r for r in central if r[1] + r[3] >= 2 * edge]
         cut = [r for r in central if r[1] + r[3] < 2 * edge and r[3] > edge]
@@ -604,7 +678,10 @@ class StableCueReader:
         cross = self._cross_read(clean)
         if not cross.text:
             cross = self._cross_read(strip)  # letters without an outline were painted over
-        if is_foreign_line(cross) or is_overlay(cross, box, faint, self._overlays):
+        if is_foreign_line(cross):
+            getattr(self._local, "foreign", []).append(LineRead(cross.text, cross.confidence, box, foreign=True))
+            return None, True
+        if is_overlay(cross, box, faint, self._overlays):
             return None, True
 
         variations = _variations(trim_sides(clean))

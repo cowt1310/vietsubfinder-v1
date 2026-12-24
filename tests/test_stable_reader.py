@@ -1,5 +1,6 @@
 """Decisions of the reader that combines AsterNet with the multilingual recognizer."""
 
+import threading
 import warnings
 
 import cv2
@@ -20,6 +21,7 @@ from vsf_core.stable_reader import (
     join_lines,
     keep_bright,
     merge_lines,
+    original_lines,
     reconcile,
     remove_border_background,
     rows_of_letters,
@@ -214,6 +216,7 @@ def test_line_without_empty_sides_or_without_any_text_is_not_cut():
 def test_dark_letters_on_a_light_box_are_read_from_the_negative(monkeypatch):
     raw = np.full((80, 400, 3), 240, np.uint8)
     reader = StableCueReader.__new__(StableCueReader)
+    reader._local = threading.local()
     unsure = LineRead("Chúng ta phi ròi", DOUBTFUL_CONFIDENCE, (10, 10, 300, 50))
     sure = LineRead("Chúng ta phải rời", 0.99, (12, 10, 302, 50))
     monkeypatch.setattr(reader.__class__, "_read_bright_text", lambda self, *a: [unsure])
@@ -315,7 +318,7 @@ def test_line_in_a_box_much_taller_than_its_text_is_read_again_from_a_tighter_bo
 def _reader(rows_of, texts) -> StableCueReader:
     """A reader whose networks are replaced: rows_of(image) gives boxes, texts maps the top of a box to its text."""
     reader = StableCueReader.__new__(StableCueReader)
-    reader._overlays = []
+    reader._overlays, reader._local = [], threading.local()
     reader._find_rows = lambda image, offset, shape: rows_of(image)
 
     def read_row(box, raw, darkest, minimum):
@@ -410,6 +413,13 @@ def _letters(*rows: tuple[int, int, int, int]) -> np.ndarray:
     return mask
 
 
+def test_lines_one_above_the_other_stay_two_lines_when_their_boxes_overlap():
+    upper, lower = LineRead("Dường như đang", 0.99, (576, -32, 1150, 40)), LineRead("tích tụ một luồng", 0.99, (430, 0, 1299, 122))
+    assert join_lines([upper, lower])[0] == "Dường như đang\ntích tụ một luồng"
+    side_by_side = [LineRead("Ý ngươi", 0.9, (500, 40, 700, 100)), LineRead("là", 0.9, (690, 36, 760, 96))]
+    assert join_lines(side_by_side)[0] == "Ý ngươi là"
+
+
 def test_rows_of_letters_that_read_well_need_no_search_for_text():
     region = np.zeros((190, 1700, 3), np.uint8)
     searches = []
@@ -449,6 +459,33 @@ def test_line_close_to_the_upper_edge_is_still_looked_for_above_the_region():
     assert not searches
 
 
+def test_short_upper_line_that_the_text_detector_misses_is_read_where_its_letters_were_seen():
+    region, above = np.zeros((190, 1700, 3), np.uint8), np.zeros((100, 1700, 3), np.uint8)
+    above[30:70, 820:880] = 255
+    upper = np.zeros((100, 1700), np.uint8)
+    upper[30:70, 820:880] = 255
+    reader = _reader(lambda image: [(650, 105, 1050, 155)], lambda box: "- Ừ" if box[1] < 60 else "- dòng dưới")
+    letters = _letters((650, 90, 1050, 130))  # low enough for one more line in the region
+    assert [line.text for line in reader.read(region, region, 0.45, (above, above), letters)] == ["- dòng dưới"]
+    lines = reader.read(region, region, 0.45, (above, above), letters, upper)
+    assert [line.text for line in lines] == ["- Ừ", "- dòng dưới"]
+    assert lines[0].box[1] == -80
+
+
+@pytest.mark.parametrize("rows_above", [0, 2])
+def test_line_whose_tops_reach_the_edge_is_read_with_what_is_above_it(rows_above):
+    """Few pixels are missing, but without them and the margin the first letter is lost."""
+    region, above = np.zeros((190, 1700, 3), np.uint8), np.zeros((100, 1700, 3), np.uint8)
+    region[:30, 650:1050] = 255
+    upper = np.zeros((100, 1700), np.uint8)
+    if rows_above:
+        above[-rows_above:, 700:720] = upper[-rows_above:, 700:720] = 255
+    found = {290: [(640, 88, 1060, 138)]}  # in the region alone nothing
+    reader = _reader(lambda image: found.get(image.shape[0], []), lambda box: "Cưỡng ép" if box[1] == 88 else "ưỡng ép")
+    lines = reader.read(region, region, 0.45, (above, above), _letters((650, 0, 1050, 30)), upper)
+    assert [line.text for line in lines] == ["Cưỡng ép"]
+
+
 def test_chinese_row_does_not_call_for_a_search():
     region = np.zeros((190, 1700, 3), np.uint8)
     searches = []
@@ -463,6 +500,39 @@ def test_chinese_row_does_not_call_for_a_search():
     assert not searches
 
 
+def test_chinese_line_comes_back_marked_as_foreign():
+    region = np.zeros((190, 1700, 3), np.uint8)
+    reader = StableCueReader.__new__(StableCueReader)
+    reader._overlays, reader._local = [], threading.local()
+    reader._cross_read = lambda strip: LineRead("奈何不了尊主", 0.99)
+    reader._find_rows = lambda image, offset, shape: []
+    region[110:150, 650:1050] = 255
+    assert reader.read(region, region, 0.45, None, _letters((650, 110, 1050, 150))) == [
+        LineRead("奈何不了尊主", 0.99, reader._local.foreign[0].box, foreign=True)
+    ]
+
+
+def test_small_signs_read_as_chinese_are_no_line_of_the_subtitle():
+    """A pattern on a sleeve passes for two strokes; the line of the original language is about as high as the other."""
+    line = LineRead("Với tư chất của huynh", 1.0, (603, 31, 1125, 103))
+    chinese = LineRead("以你资质", 1.0, (730, 107, 997, 195), foreign=True)
+    pattern = LineRead("一人", 0.98, (878, 145, 977, 183), foreign=True)
+    assert original_lines([pattern, chinese, chinese], [line]) == [chinese]
+    assert original_lines([pattern], []) == [pattern]
+
+
+def test_short_answer_above_or_below_a_real_line_is_kept_but_letters_elsewhere_are_not():
+    long = LineRead("- Lý huynh sao lại nói vậy?", 0.99, (587, 140, 1141, 200))
+    for box in ((806, 64, 922, 129), (590, 66, 700, 130), (806, 215, 922, 278)):  # same middle, same left side, below
+        for text in ("Vũ", "ừ"):
+            assert (LineRead(text, 0.99, box) in merge_lines([LineRead(text, 0.99, box), long])) == (text == "Vũ")
+        answer = LineRead("- Vũ", 0.99, box)
+        assert sorted(line.text for line in merge_lines([answer, long])) == ["- Lý huynh sao lại nói vậy?", "- Vũ"]
+        assert merge_lines([LineRead("- Vũ", DOUBTFUL_CONFIDENCE, box), long]) == [long]
+    for box in ((1300, 64, 1416, 129), (850, 100, 870, 120)):  # on the side; a small mark of the scene
+        assert merge_lines([LineRead("ở", 0.99, box), long]) == [long]
+
+
 def test_two_rows_that_touch_are_told_apart_but_accents_stay_with_their_letters():
     mask = _letters((600, 40, 1100, 76), (650, 90, 1050, 126))
     mask[76:90, 700:706] = 255  # a long "y" reaches the row below
@@ -471,6 +541,44 @@ def test_two_rows_that_touch_are_told_apart_but_accents_stay_with_their_letters(
     assert len(boxes) == 2
     assert boxes[0][1] <= 30 and 76 <= boxes[0][3] <= 92
     assert 78 <= boxes[1][1] <= 90 and boxes[1][3] >= 126
+
+
+@pytest.mark.parametrize("height", [190, 290, 400, 700])  # of the region
+@pytest.mark.parametrize("gaps", [(6, 8), (8, 5), (0, 0), (0, 7), (3, 0)])  # between the rows
+def test_three_rows_are_told_apart_whatever_the_height_of_the_region(height, gaps):
+    """Two Vietnamese lines and the Chinese one: a high region must not make them pass for a single row."""
+    mask, y, rows = np.zeros((height, 1152), np.uint8), 40, []
+    for (x1, x2), gap in zip([(405, 749), (312, 842), (370, 780)], (*gaps, 0)):
+        mask[y + 9 : y + 28, x1:x2] = 255  # letters without an ascender
+        mask[y : y + 9, x1 + 40 : x1 + 60] = 255  # an accent on a capital letter
+        mask[y + 28 : y + 36, x2 - 60 : x2 - 50] = 255  # a tail
+        rows.append((y, y + 36))
+        y += 36 + gap
+    boxes = rows_of_letters(mask, (height, 1152, 3))
+    assert len(boxes) == 3
+    for (top, bottom), box in zip(rows, boxes):
+        assert abs(box[1] - top) <= 10 and abs(box[3] - bottom) <= 10
+
+
+@pytest.mark.parametrize("height", [120, 190, 400])
+def test_accents_that_stand_apart_belong_to_their_line(height):
+    mask = np.zeros((height, 1152), np.uint8)
+    mask[60:84, 540:612] = 255  # a capital letter
+    mask[52:57, 560:590] = 255  # a circumflex above it
+    mask[45:49, 560:590] = 255  # a tilde above that
+    mask[87:91, 570:576] = 255  # a dot below
+    ((_, top, _, bottom),) = rows_of_letters(mask, (height, 1152, 3))
+    assert top <= 45 and bottom >= 91
+
+
+@pytest.mark.parametrize("left", [13, 18, 22, 26])  # rows of the upper line that the region still has
+@pytest.mark.parametrize("gap", [2, 4, 6])
+def test_rest_of_a_line_that_the_region_cuts_is_no_accent_of_the_next_one(left, gap):
+    mask = np.zeros((130, 1152), np.uint8)
+    mask[:left, 397:757] = 255
+    mask[left + gap : left + gap + 37, 325:827] = 255
+    lower = rows_of_letters(mask, (195, 1728, 3))[-1]
+    assert lower[1] >= int(1.5 * left)
 
 
 def test_row_with_more_bright_strokes_beside_it_is_searched_for_text():

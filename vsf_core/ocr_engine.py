@@ -248,9 +248,10 @@ class SubtitleOCREngine:
         min_confidence: float = 0.45,
         above: tuple[np.ndarray, np.ndarray] | None = None,
         letters: np.ndarray | None = None,
+        letters_above: np.ndarray | None = None,
     ) -> list[LineRead]:
         """Vietnamese only: read a cue from what stayed the same on screen; see stable_reader.py. Thread-safe."""
-        return self._stable_reader().read(raw, darkest, min_confidence, above, letters)
+        return self._stable_reader().read(raw, darkest, min_confidence, above, letters, letters_above)
 
     def learn_overlays(self, image: np.ndarray | None) -> None:
         """Set the permanent watermark that read_cue leaves out (None: there is none, whatever the last video had)."""

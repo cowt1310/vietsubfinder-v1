@@ -98,7 +98,7 @@ def test_offline_cleaner_removes_gibberish_and_merges_multi_cue_duplicates() -> 
         SubtitleEntry(11, 222520, 222880, "Ông tà không dám lên nữa đâu", 0.91),
     ]
     # Pauses of up to 720 ms inside one line: only joined when the user widens the gap
-    report = clean_subtitles_offline(entries, CleanOptions(max_merge_gap_ms=1500))
+    report = clean_subtitles_offline(entries, CleanOptions(merge_duplicates=True, max_merge_gap_ms=1500))
 
     # Expect: #1 (<250ms) removed, (#2+#3) merged, (#4+#5) merged, (#6..#9) merged, (#10+#11) merged -> 4 entries
     assert len(report.entries) == 4, f"Got {len(report.entries)}: {[e.text for e in report.entries]}"
@@ -137,7 +137,7 @@ def test_offline_cleaner_preserves_glued_dialogue_and_prefers_spaced_or_longer_c
         SubtitleEntry(4, 163000, 163480, "Cắc người còn khộng giữ được", 1.0),
         SubtitleEntry(5, 164320, 165520, "Các người còn không giữ được", 1.0),
     ]
-    report = clean_subtitles_offline(entries, CleanOptions(max_merge_gap_ms=1500))
+    report = clean_subtitles_offline(entries, CleanOptions(merge_duplicates=True, max_merge_gap_ms=1500))
     assert len(report.entries) == 3
     assert report.entries[0].text == "Thấysao?"
     assert report.entries[1].text == "Đôngy cố lên"
@@ -175,11 +175,8 @@ def test_cleaner_dialog_and_main_window_undo_headless(monkeypatch: pytest.Monkey
     dlg = SubtitleCleanerDialog(dirty_entries, language_hint="Tiếng Việt")
     try:
         assert dlg.last_report is not None
-        assert len(dlg.cleaned_entries) == 3
-        assert dlg.cleaned_entries[0].text == "/x"
-        assert dlg.cleaned_entries[1].text == "Tập 238"
-        assert dlg.cleaned_entries[2].text == "Châm phắp tốt quá"
-        assert dlg.preview_table.rowCount() == 4  # removed + suspect-kept + edited + merged
+        assert [e.text for e in dlg.cleaned_entries] == ["/x", "Tập 238", "Châm phắp tốt quá", "Châm phắp tốt quá"]
+        assert dlg.preview_table.rowCount() == 3  # removed + suspect-kept + edited; equal lines are left alone
         assert dlg.btn_apply.isEnabled()
 
         # Verify multi-key input masking & toggle visibility
@@ -203,7 +200,7 @@ def test_cleaner_dialog_and_main_window_undo_headless(monkeypatch: pytest.Monkey
 
         win._push_undo_snapshot()
         win.sub_table.replace_entries(dlg.cleaned_entries)
-        assert len(win.sub_table.get_entries()) == 3
+        assert len(win.sub_table.get_entries()) == 4
         assert win.btn_undo.isEnabled()
 
         win.on_undo_table()
@@ -219,3 +216,27 @@ def test_syllables_with_the_rhymes_uu_and_uyu_are_vietnamese():
     for word in ("Cứu!", "lưu", "hữu", "mưu", "cừu", "Tửu", "Khuỷu"):
         assert is_valid_vietnamese_syllable(word), word
     assert vietnamese_cleanliness_score("Cứu!") >= 0.7
+
+
+def test_equal_lines_right_after_one_another_stay_two_lines_with_their_own_times() -> None:
+    """The scan tells whether it was one line or two; the filter only sees the words and must not guess."""
+    said = "Muốn đi khắp tứ đại Tiên Vực"
+    entries = [SubtitleEntry(1, 507000, 508240, said, 0.99), SubtitleEntry(2, 508240, 509240, said, 0.99)]
+    report = clean_subtitles_offline(entries)
+    assert [(e.start_ms, e.end_ms, e.text) for e in report.entries] == [(507000, 508240, said), (508240, 509240, said)]
+    assert report.merged_count == 0
+
+
+def test_filter_window_does_not_join_lines_unless_told_to() -> None:
+    from PySide6.QtWidgets import QApplication
+    from vsf_ui.cleaner_dialog import SubtitleCleanerDialog
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    dlg = SubtitleCleanerDialog([SubtitleEntry(1, 0, 1000, "Đi thôi", 0.99)])
+    try:
+        assert not dlg.chk_merge_dups.isChecked() and not dlg._build_offline_options().merge_duplicates
+        dlg.chk_merge_dups.setChecked(True)
+        assert dlg._build_offline_options().merge_duplicates
+    finally:
+        dlg.close()
