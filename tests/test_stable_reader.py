@@ -594,6 +594,20 @@ def test_three_rows_are_told_apart_whatever_the_height_of_the_region(height, gap
         assert abs(box[1] - top) <= 10 and abs(box[3] - bottom) <= 10
 
 
+@pytest.mark.parametrize("thin_at", [0, 9, 17])  # rows below the tails
+def test_thin_line_of_the_scene_between_two_rows_does_not_cut_the_tails_off(thin_at):
+    """What touches the edge of a box is painted over: without their tails "ngươi duyên" would become "nươi du ên"."""
+    mask = np.zeros((120, 1024), np.uint8)
+    mask[54:79, 240:780] = 255
+    mask[79:87, 392:408] = mask[79:87, 633:645] = 255  # the tails of "g" and "y"
+    mask[87:105, 463:466] = 255  # the thin line, thinner in one place
+    mask[87 + thin_at, 464:466] = 0
+    mask[105:120, 389:490] = 255  # the Chinese line, which the region cuts
+    upper, lower = rows_of_letters(mask, (120, 1024, 3))
+    assert upper[1] <= 48 and 90 <= upper[3] <= 105
+    assert 87 <= lower[1] <= 102 and lower[3] == 120
+
+
 @pytest.mark.parametrize("height", [120, 190, 400])
 def test_accents_that_stand_apart_belong_to_their_line(height):
     mask = np.zeros((height, 1152), np.uint8)

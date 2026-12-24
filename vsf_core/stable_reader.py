@@ -180,12 +180,18 @@ def _single_rows(ink: np.ndarray, top: int, bottom: int) -> list[tuple[int, int]
     first, last = top + round(0.3 * height), top + round(0.7 * height)
     if not top < first < last < bottom:
         return [(top, bottom)]
+    peaks = ink[top:first].max(), ink[last:bottom].max()
     low = ink[first:last].min()
-    if low > 0.1 * min(ink[top:first].max(), ink[last:bottom].max()):
+    if low > 0.1 * min(peaks):
         return [(top, bottom)]
-    valleys = np.split(lowest := np.flatnonzero(ink[first:last] == low), np.flatnonzero(np.diff(lowest) > 1) + 1)
-    middle = first + int(min((v.mean() for v in valleys), key=lambda at: abs(at - 0.5 * (last - first))))
-    return _single_rows(ink, top, middle) + _single_rows(ink, middle, bottom)
+    # A thin line of the scene can go through the gap between them, and it is not equally wide everywhere
+    empty = np.flatnonzero(ink[first:last] <= max(low, 0.02 * max(peaks)))
+    valleys = [v for v in np.split(empty, np.flatnonzero(np.diff(empty) > 1) + 1) if ink[first + v].min() == low]
+    valley = first + min(valleys, key=lambda v: abs(v.mean() - 0.5 * (last - first)))
+    above, below = int(valley[0]), int(valley[-1]) + 1
+    if below - above < 0.1 * height:
+        above = below = (above + below) // 2
+    return _single_rows(ink, top, above) + _single_rows(ink, below, bottom)
 
 
 def _with_accents(parts: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -222,9 +228,29 @@ def rows_of_letters(letters: np.ndarray, shape: tuple[int, ...]) -> list[Box]:
         # Room for an ellipsis, whose dots are too small to be taken for letters
         side = 0.6 * (bottom - top)
         x1, x2 = (int(columns[0]) - side) * across, (int(columns[-1]) + 1 + side) * across
-        y1, y2 = max(above, top - pad) * down, min(below, bottom + pad) * down
+        y1, y2 = max(above, top - pad), min(below, bottom + pad)
+        if y1 > top - pad or y2 < bottom + pad:  # another row is close: at least no letter may touch the edge
+            first, last = _reach_of_row(letters, top, bottom)
+            y1 = y1 if first > y1 else first - 0.08 * (bottom - top)
+            y2 = y2 if last < y2 else last + 0.08 * (bottom - top)
+        y1, y2 = y1 * down, y2 * down
         boxes.append((max(0, int(x1)), max(0, int(y1)), min(shape[1], round(x2)), min(shape[0], round(y2))))
     return boxes
+
+
+def _reach_of_row(letters: np.ndarray, top: int, bottom: int) -> tuple[int, int]:
+    """The first row and the one after the last that the letters of the row top..bottom reach, with their tails."""
+    start = max(0, top - (bottom - top) // 2)
+    part = letters[start : bottom + (bottom - top) // 2]
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(part, connectivity=8)
+    inside = np.bincount(labels[top - start : bottom - start].ravel(), minlength=count)
+    y, h, area = stats[:, cv2.CC_STAT_TOP], stats[:, cv2.CC_STAT_HEIGHT], stats[:, cv2.CC_STAT_AREA]
+    # What goes on beyond the part is a stroke that joins two rows
+    own = (inside >= 0.5 * area) & (y > 0) & (y + h < len(part))
+    own[0] = False
+    if not own.any():
+        return top, bottom
+    return min(top, start + int(y[own].min())), max(bottom, start + int((y + h)[own].max()))
 
 
 def _with_overlooked(rows: list[Box], seen: list[Box]) -> list[Box]:
