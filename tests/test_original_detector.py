@@ -505,7 +505,9 @@ def _entries_of(monkeypatch, cues):
             text, chinese = (*cues[int(darkest[0, 0, 0])][3:], "")[:2]
             if isinstance(chinese, str):
                 chinese = LineRead(chinese, 0.99, (0, 20, 60, 40), foreign=True)
-            lines = [LineRead(text, 0.99, (0, 0, 60, 20)), chinese]
+            rows = text.split("\n")
+            tops = [20 * (k + 1 - len(rows)) for k in range(len(rows))]
+            lines = [*(LineRead(row, 0.99, (0, top, 60, top + 20)) for row, top in zip(rows, tops)), chinese]
             return [line for line in lines if line.text]
 
     entries = pipeline.run_extraction_pipeline("x.mp4", ScanConfig(detector="original"), ocr_engine=Engine())
@@ -578,7 +580,7 @@ def test_scraps_of_one_chinese_line_do_not_cut_a_line_in_two(monkeypatch):
 def test_short_answer_that_joins_a_long_line_is_not_swallowed_by_it(monkeypatch):
     long = "- Bọn họ cũng đừng hòng sống sót"
     cues = [(1000, 2000, False, long), (2000, 2800, True, "- Ừ\n" + long)]
-    assert _entries_of(monkeypatch, cues) == [(1000, 2000, long), (2000, 2800, "- Ừ\n" + long)]
+    assert _entries_of(monkeypatch, cues) == [(1000, 2800, long[2:]), (2000, 2800, "Ừ")]
     junk = [(1000, 2000, False, long), (2000, 2800, True, "x7\n" + long)]
     assert _entries_of(monkeypatch, junk) == [(1000, 2800, long)]
 

@@ -116,6 +116,39 @@ def clean_line(picture: np.ndarray, box: Box) -> np.ndarray:
     return line
 
 
+def with_end_dots(picture: np.ndarray, box: Box) -> Box:
+    """
+    `box`, made wider when its right edge cuts an ellipsis.
+
+    The dots are too small for the text detector, and one that touches the edge is taken for background:
+    "Ta..." would be read as "Ta..", "Ta." or "Ta". Two equal dots side by side on the row are no accident.
+    """
+    x1, y1, x2, y2 = box
+    height = y2 - y1
+    left, right = max(x1, x2 - height), min(picture.shape[1], x2 + round(1.2 * height))
+    value = picture[y1:y2, left:right].max(axis=2)
+    brightest = float(np.percentile(picture[y1:y2, x1:x2].max(axis=2), 99))
+    if brightest == 0:
+        return box
+    bright = (value > 0.6 * brightest).astype(np.uint8)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(bright, connectivity=4)
+    dots: list[tuple[int, int, int]] = []  # x, y and size, from left to right
+    for x, y, w, h, area in sorted(stats[1:].tolist()):
+        size = max(w, h)
+        if not (0.06 * height <= size <= 0.25 * height and min(w, h) >= 0.6 * size and area >= 0.6 * w * h):
+            continue
+        if y + 0.5 * h < 0.5 * height or x == 0 or x + w == right - left or y + h == height:
+            continue
+        slack = max(2.0, 0.35 * size)
+        before = [d for d in dots if abs(d[1] - y) <= slack and abs(d[2] - size) <= slack]
+        dots.append((x, y, size))
+        if before and x - (before[-1][0] + before[-1][2]) <= 2 * size:
+            first, end = before[-1][0] + left, x + w + left
+            if first <= x2 + 0.3 * height and end + size > x2:
+                x2 = min(picture.shape[1], end + max(size, 3))
+    return x1, y1, x2, y2
+
+
 def trim_sides(line: np.ndarray) -> np.ndarray:
     """Cut off the empty ends of a cleaned line: AsterNet garbles a short text in a wide empty strip."""
     value = line.max(axis=2)
@@ -376,10 +409,8 @@ def merge_lines(lines: list[LineRead]) -> list[LineRead]:
     return sorted(kept, key=lambda r: (r.box[1] + r.box[3], r.box[0]))
 
 
-def join_lines(lines: list[LineRead]) -> tuple[str, float]:
-    """Text and confidence of a whole cue; parts of one row are joined by a space."""
-    if not lines:
-        return "", 0.0
+def rows_of(lines: list[LineRead]) -> list[LineRead]:
+    """The rows of text from top to bottom; parts of one row are joined by a space."""
     rows: list[list[LineRead]] = []
     for line in lines:
         x1, y1, x2, y2 = line.box
@@ -388,8 +419,20 @@ def join_lines(lines: list[LineRead]) -> tuple[str, float]:
             rows[-1].append(line)
         else:
             rows.append([line])
-    text = "\n".join(" ".join(p.text for p in sorted(row, key=lambda p: p.box[0])) for row in rows)
-    return text, min(line.confidence for line in lines)
+    return [
+        LineRead(
+            " ".join(p.text for p in sorted(row, key=lambda p: p.box[0])),
+            min(p.confidence for p in row),
+            (min(p.box[0] for p in row), min(p.box[1] for p in row), max(p.box[2] for p in row), max(p.box[3] for p in row)),
+        )
+        for row in rows
+    ]
+
+
+def join_lines(lines: list[LineRead]) -> tuple[str, float]:
+    """Text and confidence of a whole cue."""
+    rows = rows_of(lines)
+    return "\n".join(row.text for row in rows), min((row.confidence for row in rows), default=0.0)
 
 
 def _without_cut_signs(lines: list[LineRead], width: int) -> list[LineRead]:
@@ -670,9 +713,9 @@ class StableCueReader:
         self, box: Box, raw: np.ndarray, darkest: np.ndarray, min_confidence: float
     ) -> tuple[LineRead | None, bool]:
         """The Vietnamese line in this box, if any, and whether its content is certain."""
-        x1, y1, x2, y2 = box
+        x1, y1, x2, y2 = whole = with_end_dots(darkest, box)
         strip = darkest[y1:y2, x1:x2]
-        clean = clean_line(darkest, box)
+        clean = clean_line(darkest, whole)
         value = clean.max(axis=2)  # brightness of the strongest colour: red and blue text count as bright
         faint = float(np.percentile(value, 99)) < FAINT
         cross = self._cross_read(clean)

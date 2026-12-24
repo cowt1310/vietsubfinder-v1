@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 import os
 from pathlib import Path
 import cv2
@@ -9,9 +10,11 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 import pytest
 
+from vsf_core import pipeline
 from vsf_core.detector import apply_kmeans_text_filter
 from vsf_core.exporter import export_srt, parse_srt
 from vsf_core.models import (
+    CandidateSegment,
     ROIBox,
     ScanConfig,
     SubtitleEntry,
@@ -20,6 +23,7 @@ from vsf_core.models import (
 )
 from vsf_core.ocr_engine import SubtitleOCREngine
 from vsf_core.pipeline import run_extraction_pipeline
+from vsf_core.stable_reader import LineRead
 
 
 def _get_font(size: int = 28) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -496,3 +500,23 @@ def test_iter_in_background_keeps_order_forwards_errors_and_stops_on_break() -> 
         if x == 3:
             break
     assert stop.is_set()
+
+
+@pytest.mark.parametrize("top, rows_above", [(60, 0), (0, 12), (-40, 52), (-130, 120)])
+def test_picture_for_the_ai_shows_the_line_that_reaches_over_the_region(top, rows_above) -> None:
+    """The region cuts the accents off the upper line of a subtitle of two: an AI then reads "Đáng" as "Đang"."""
+
+    class Engine:
+        def learn_overlays(self, image) -> None: ...
+
+        def read_cue(self, *pictures) -> list[LineRead]:
+            rows = [(10, top, 90, top + 40), (10, top + 50, 90, top + 90)]
+            return [LineRead("Đáng tiếc", 0.99, rows[0]), LineRead("Lý mỗ", 0.99, rows[1])]
+
+    above, crop = np.full((120, 100, 3), 9, np.uint8), np.full((200, 100, 3), 5, np.uint8)
+    segment = CandidateSegment(0, 900, crop, raw_crop_bgr=crop, darkest_crop_bgr=crop, above_bgr=(above, above))
+    overlay: Future = Future()
+    overlay.set_result(None)
+    (_, read), = pipeline._read_in_parallel(Engine(), iter([segment]), overlay, ScanConfig())
+    assert [line.text for line in read.lines] == ["Đáng tiếc", "Lý mỗ"]
+    assert read.picture.shape == (200 + rows_above, 100, 3) and (read.picture[:rows_above] == 9).all()

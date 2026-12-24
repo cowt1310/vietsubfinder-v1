@@ -26,6 +26,7 @@ from vsf_core.stable_reader import (
     remove_border_background,
     rows_of_letters,
     trim_sides,
+    with_end_dots,
 )
 from vsf_core.vi_recognizer import prepare_hardsub_line_rgb
 
@@ -277,6 +278,39 @@ def test_dot_that_touches_the_edge_of_the_box_belongs_to_its_letter():
     assert line.shape == (50, 160, 3)
     assert line[48, 45].min() > 200
     assert line[45, 155].max() == 0
+
+
+def _line_with_dots(count: int, y: int = 62, scene: tuple[int, int, int] = (40, 30, 30)) -> np.ndarray:
+    """Letters up to x = 296, then dots of 8 pixels every 14; everything has a dark outline."""
+    picture = np.full((100, 600, 3), scene, np.uint8)
+    shapes = [((x, 38), (x + 16, 66)) for x in range(118, 290, 27)]
+    shapes += [((306 + 14 * i, y), (306 + 14 * i + 7, y + 7)) for i in range(count)]
+    for (x1, y1), (x2, y2) in shapes:
+        cv2.rectangle(picture, (x1 - 3, y1 - 3), (x2 + 3, y2 + 3), (0, 0, 0), -1)
+    for a, b in shapes:
+        cv2.rectangle(picture, a, b, (255, 255, 255), -1)
+    return picture
+
+
+@pytest.mark.parametrize("right", [304, 309, 316, 323, 330, 338])
+@pytest.mark.parametrize("scene", [(40, 30, 30), (60, 120, 255)])
+def test_ellipsis_that_the_box_cuts_is_read_whole(right, scene):
+    picture = _line_with_dots(3, scene=scene)
+    box = with_end_dots(picture, (90, 25, right, 80))
+    assert box[:2] == (90, 25) and box[3] == 80
+    end = clean_line(picture, box)[:, 301 - 90 :].max(axis=2) > 200
+    assert cv2.connectedComponents(end.astype(np.uint8))[0] - 1 == 3
+
+
+def test_box_without_an_ellipsis_at_its_end_stays_as_it_is():
+    box = (90, 25, 316, 80)
+    assert with_end_dots(_line_with_dots(0), box) == box
+    assert with_end_dots(_line_with_dots(1), box) == box  # a full stop is small enough to be inside
+    assert with_end_dots(_line_with_dots(3, y=40), box) == box  # sparks beside the letters
+    assert with_end_dots(_line_with_dots(3), (90, 25, 380, 80)) == (90, 25, 380, 80)
+    far = np.roll(_line_with_dots(3), 90, axis=1)  # the line of somebody else, further to the right
+    assert with_end_dots(far, box) == box
+    assert with_end_dots(np.zeros((100, 600, 3), np.uint8), box) == box
 
 
 def test_white_letters_on_strong_blue_are_cleaned_without_a_warning():

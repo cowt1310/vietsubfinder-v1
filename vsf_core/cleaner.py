@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 import re
@@ -69,6 +70,7 @@ _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 _NOISE_SYMBOL_RE = re.compile(r"[`~@#$%^&*_=+|\\<>]")
 CLEAR_CONFIDENCE = 0.85  # below it only one reader could read the line, or none could read it well
 WATERMARK_REASON = "Watermark"
+DASHES = ("-", "–", "—")  # before a line: two people speak at once
 DOUBT = "Nghi ngờ"  # reasons that start with this are shown in the preview although the line stays
 _WORD_STRIP_PUNCT = "\"'“”‘’.,?!:;()[]{}…—–-/"
 
@@ -381,15 +383,20 @@ def rescue_lost_lines(original: list[SubtitleEntry], report: CleanReport) -> Cle
     watermark comes back and is shown as doubtful. The stages before should never need it.
     """
     removed_on_purpose = {
-        c.start_ms for c in report.changes if c.action == "removed" and c.reason.startswith(WATERMARK_REASON)
+        (c.start_ms, c.end_ms, c.before_text)
+        for c in report.changes
+        if c.action == "removed" and c.reason.startswith(WATERMARK_REASON)
     }
+    beginning = defaultdict(list)  # more than one line at a time where two people speak at once
+    for line in original:
+        beginning[line.start_ms].append(line)
     # The entry that starts last at or before a line covers it; both lists are in time order
     starts = [e.start_ms for e in report.entries]
     rescued = 0
     back: list[SubtitleEntry] = []
     replaced: set[int] = set()
     for line in original:
-        if line.start_ms in removed_on_purpose or not read_clearly(line.text, line.confidence):
+        if (line.start_ms, line.end_ms, line.text) in removed_on_purpose or not read_clearly(line.text, line.confidence):
             continue
         # An equal line that ends where this one begins is another line
         near = [
@@ -399,14 +406,26 @@ def rescue_lost_lines(original: list[SubtitleEntry], report: CleanReport) -> Cle
         ]
         if any(_represents(report.entries[i].text, line.text) for i in near):
             continue
-        replaced.update(i for i in near if starts[i] == line.start_ms)
+        beside = [other.text for other in beginning[line.start_ms] if other is not line]
+        replaced.update(
+            i
+            for i in near
+            if starts[i] == line.start_ms and not any(_represents(report.entries[i].text, text) for text in beside)
+        )
         back.append(_copy(line))
         rescued += 1
     if not rescued:
         return report
-    times = {e.start_ms for e in back}
+    times = defaultdict(list)
+    for line in back:
+        times[line.start_ms].append(line)
+
+    def about_them(change: CleanChange) -> bool:
+        lines = times.get(change.start_ms, [])
+        return bool(lines) and (len(lines) == len(beginning[change.start_ms]) or _is_about(change, lines))
+
     report.entries = [e for i, e in enumerate(report.entries) if i not in replaced] + back
-    report.changes = [c for c in report.changes if c.start_ms not in times] + [
+    report.changes = [c for c in report.changes if not about_them(c)] + [
         CleanChange("keep", e.start_ms, e.end_ms, e.text, e.text, f"{DOUBT}: suýt bị mất, đã giữ lại câu đọc rõ") for e in back
     ]
     report.removed_count = sum(c.action == "removed" for c in report.changes)
@@ -429,17 +448,31 @@ def _represents(result: str, line: str) -> bool:
     return any(same_line(part, sub) for part in result.splitlines() for sub in line.splitlines())
 
 
+def _is_about(change: CleanChange, lines: list[SubtitleEntry]) -> bool:
+    """Lines that begin at the same moment are told apart by their words."""
+    return any(_represents(change.before_text, line.text) for line in lines)
+
+
 def restore_change(report: CleanReport, change: CleanChange) -> bool:
     """Undo one removal or merge of the report: the lines come back exactly as they were."""
     if change.action not in ("removed", "merged") or not change.sources:
         return False
     if change.action == "merged":
-        report.entries = [e for e in report.entries if e.start_ms != change.start_ms]
+        report.entries = [
+            e
+            for e in report.entries
+            if (e.start_ms, e.end_ms) != (change.start_ms, change.end_ms)
+            or not any(_represents(e.text, line.text) for line in change.sources)
+        ]
         report.merged_count -= len(change.sources) - 1
     else:
         report.removed_count -= 1
     # An AI answer about the joined line no longer has a line that it belongs to
-    report.changes = [c for c in report.changes if c is not change and c.start_ms != change.start_ms]
+    report.changes = [
+        c
+        for c in report.changes
+        if c is not change and (c.start_ms != change.start_ms or not _is_about(c, change.sources))
+    ]
     for line in change.sources:
         report.entries.append(_copy(line))
         report.changes.append(CleanChange("keep", line.start_ms, line.end_ms, line.text, line.text, f"{DOUBT}: bạn đã giữ lại"))
@@ -504,7 +537,7 @@ def clean_subtitles_offline(
             score = vietnamese_cleanliness_score(text)
             if score < opts.min_cleanliness_score and not read_clearly(text, item.confidence):
                 if opts.min_preserve_gibberish_ms > 0 and duration_ms >= opts.min_preserve_gibberish_ms:
-                    # Recall-first safety: keep >=250ms noisy OCR cues (e.g. '/x', 'n:') so Hybrid Vision
+                    # Recall-first safety: keep >=250ms noisy OCR cues (e.g. '/x', 'n:') so AI Vision
                     # or the user can inspect the original crop instead of losing a real dialogue timestamp!
                     suspect_note = f"{DOUBT} lỗi OCR (điểm sạch {score:.0%}, giữ mốc {duration_ms}ms)"
                 else:

@@ -73,7 +73,6 @@ class ExtractionWorker(QThread):
     deviceDetected = Signal(str)
     progressUpdated = Signal(float, float)  # percent, fps
     entryAdded = Signal(object)
-    entryUpdated = Signal(object)
     scanCompleted = Signal(int, float, bool)  # total_entries, elapsed_sec, was_cancelled
     scanFailed = Signal(str)
 
@@ -126,7 +125,6 @@ class ExtractionWorker(QThread):
                 ocr_engine=engine,
                 on_progress=lambda pct, fps: self.progressUpdated.emit(pct, fps),
                 on_entry_added=lambda entry: self.entryAdded.emit(entry),
-                on_entry_updated=lambda entry: self.entryUpdated.emit(entry),
                 should_cancel=self.is_cancelled,
             )
             elapsed = time.perf_counter() - t0
@@ -499,7 +497,7 @@ class MainWindow(QMainWindow):
         self.btn_clean_subs.setIcon(get_icon("sparkles", "#FFFFFF", 15))
         self.btn_clean_subs.setIconSize(QSize(15, 15))
         self.btn_clean_subs.setEnabled(False)
-        self.btn_clean_subs.setToolTip("Lọc dòng rác OCR và chuẩn hóa bằng Hybrid AI Vision")
+        self.btn_clean_subs.setToolTip("Lọc dòng rác OCR và chuẩn hóa bằng AI Vision")
         self.btn_clean_subs.clicked.connect(self.on_open_cleaner_dialog)
 
         self.btn_review_subs = QPushButton(" Đối chiếu ảnh")
@@ -840,7 +838,6 @@ class MainWindow(QMainWindow):
         self._worker.deviceDetected.connect(self._set_device_badge)
         self._worker.progressUpdated.connect(self._on_worker_progress)
         self._worker.entryAdded.connect(self._on_worker_entry_added)
-        self._worker.entryUpdated.connect(self._on_worker_entry_updated)
         self._worker.scanCompleted.connect(self._on_worker_completed)
         self._worker.scanFailed.connect(self._on_worker_failed)
         self._worker.start()
@@ -858,9 +855,6 @@ class MainWindow(QMainWindow):
 
     def _on_worker_entry_added(self, entry: SubtitleEntry) -> None:
         self.sub_table.add_entry(entry, auto_scroll=True)
-
-    def _on_worker_entry_updated(self, entry: SubtitleEntry) -> None:
-        self.sub_table.update_last_entry(entry)
 
     def _on_worker_completed(self, total_count: int, elapsed: float, cancelled: bool) -> None:
         self._cleanup_worker()

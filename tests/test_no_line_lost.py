@@ -183,31 +183,28 @@ def _nonsense(rows):
 HOSTILE = [_drop_all, _shift, _shift_from_the_middle, _rewrite, _too_few, _one_text_for_all, _nonsense]
 
 
-@pytest.mark.parametrize("mode", ["text_only", "hybrid", "vision_all"])
+@pytest.mark.parametrize("mode", ["text_only", "vision_all"])
 @pytest.mark.parametrize("answer", HOSTILE)
 def test_no_clear_line_vanishes_whatever_the_ai_answers(monkeypatch, mode, answer) -> None:
     rows = _film(_crop() if mode != "text_only" else None)
     shown: list[list[str]] = []
-    real_sheet = vision.build_contact_sheet_jpeg
     by_time = [r.text for r in rows]
-
-    def sheet(items):
-        return real_sheet(items)
 
     def text_call(payload, *a, **k):
         return answer([p["text"] for p in payload])
 
-    def vision_call(batch_payload, config, key_cursor, image_jpeg=None, user_prompt_override="", **k):
+    def vision_call(batch_payload, config, key_cursor, pictures=(), user_prompt_override="", **k):
+        if "đọc chính xác" not in user_prompt_override:  # the second look at what it wants to change
+            return answer([label.split("“")[1].split("”")[0] for label, _ in pictures])
         n = int(user_prompt_override.split("đọc chính xác ")[1].split(" ")[0])
         start = sum(len(s) for s in shown)
         shown.append(by_time[start : start + n])
         return answer((shown[-1] + [""] * n)[:n])
 
-    monkeypatch.setattr(vision, "build_contact_sheet_jpeg", sheet)
     monkeypatch.setattr(ai, "_call_gemini_batch", text_call)
     monkeypatch.setattr(vision, "_call_gemini_batch", vision_call)
     cfg = AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0, batch_size=12)
-    rep = vision.proofread_subtitles_with_hybrid_vision(rows, cfg, mode=mode)
+    rep = vision.proofread_subtitles_with_vision(rows, cfg, mode=mode)
     kept = {(e.start_ms, e.end_ms): e.text for e in rep.entries}
     for r in rows[:-2]:
         assert ai.same_line(r.text, kept.get((r.start_ms, r.end_ms), "")), (r.text, kept.get((r.start_ms, r.end_ms)))
@@ -219,14 +216,14 @@ def test_no_clear_line_vanishes_whatever_the_ai_answers(monkeypatch, mode, answe
 def test_doubtful_line_keeps_its_confidence_when_the_ai_answer_is_refused(monkeypatch) -> None:
     rows = [_row(0, 1000, "Ta đi trước một bước", 0.5, _crop())]
     monkeypatch.setattr(vision, "_call_gemini_batch", lambda *a, **k: [{"id": 1, "text": "", "drop": True}])
-    rep = vision.proofread_subtitles_with_hybrid_vision(
-        rows, AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0), polish_rest_with_text=False
+    rep = vision.proofread_subtitles_with_vision(
+        rows, AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0)
     )
     assert [(e.text, e.confidence) for e in rep.entries] == [("Ta đi trước một bước", 0.5)]
     assert rep.changes[0].reason.startswith("Nghi ngờ")
 
 
-@pytest.mark.parametrize("mode", ["hybrid", "vision_all", "text_only"])
+@pytest.mark.parametrize("mode", ["vision_all", "text_only"])
 @pytest.mark.parametrize("gap", [0, 40, 400])
 @pytest.mark.parametrize("conf", [1.0, 0.99, 0.8])
 def test_the_ai_may_not_join_two_equal_lines(monkeypatch, mode, gap, conf) -> None:
@@ -239,7 +236,7 @@ def test_the_ai_may_not_join_two_equal_lines(monkeypatch, mode, gap, conf) -> No
     monkeypatch.setattr(ai, "_call_gemini_batch", only_the_first)
     monkeypatch.setattr(vision, "_call_gemini_batch", only_the_first)
     cfg = AICleanerConfig(api_keys=["k"], inter_batch_delay_sec=0)
-    rep = vision.proofread_subtitles_with_hybrid_vision(clean_subtitles_offline(rows).entries, cfg, mode=mode)
+    rep = vision.proofread_subtitles_with_vision(clean_subtitles_offline(rows).entries, cfg, mode=mode)
     assert [(e.start_ms, e.end_ms, e.text) for e in rep.entries] == [(r.start_ms, r.end_ms, line) for r in rows]
 
 

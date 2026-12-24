@@ -48,7 +48,7 @@ from vsf_core.cleaner import (
     restore_change,
 )
 from vsf_core.models import ROIBox, SubtitleEntry, ms_to_display_time
-from vsf_core.vision_cleaner import is_suspect_for_vision, proofread_subtitles_with_hybrid_vision
+from vsf_core.vision_cleaner import proofread_subtitles_with_vision
 from vsf_ui.icons import get_icon, render_svg_pixmap
 
 
@@ -74,7 +74,7 @@ class FetchModelsWorker(QThread):
 
 
 class AICleanerWorker(QThread):
-    """Run optional offline pre-clean + batched Hybrid AI Vision / Text proofreading in background."""
+    """Run optional offline pre-clean + batched AI Vision / Text proofreading in background."""
 
     progressUpdated = Signal(int, int, str)
     completed = Signal(object)  # Emits CleanReport
@@ -85,8 +85,7 @@ class AICleanerWorker(QThread):
         entries: list[SubtitleEntry],
         ai_config: AICleanerConfig,
         offline_opts: CleanOptions | None,
-        ai_mode: str = "hybrid",
-        polish_rest_with_text: bool = True,
+        ai_mode: str = "vision_all",
         video_path: str | None = None,
         roi: ROIBox | None = None,
         parent: QWidget | None = None,
@@ -96,7 +95,6 @@ class AICleanerWorker(QThread):
         self.ai_config = ai_config
         self.offline_opts = offline_opts
         self.ai_mode = ai_mode
-        self.polish_rest_with_text = polish_rest_with_text
         self.video_path = video_path
         self.roi = roi
         self._cancelled = False
@@ -113,14 +111,14 @@ class AICleanerWorker(QThread):
             offline_removed = 0
             offline_merged = 0
             offline_changes: list[CleanChange] = []
-            offline_notes: dict[int, CleanChange] = {}  # rows that stayed, but were edited or are doubtful
+            offline_notes: dict[tuple[int, int, str], CleanChange] = {}  # rows that stayed, but were edited or are doubtful
 
             has_visual_source = bool(self.video_path) or any(e.crop_jpeg is not None for e in self.entries)
 
             if self.offline_opts is not None:
                 self.progressUpdated.emit(0, 1, "Đang chạy lọc Offline bước 1...")
                 # In Vision mode with RGB crops or video available, keep garbled lines so Vision can rescue them!
-                if self.ai_mode in ("hybrid", "vision_all") and has_visual_source:
+                if self.ai_mode == "vision_all" and has_visual_source:
                     self.offline_opts.preserve_gibberish_for_vision = True
                 off_report = clean_subtitles_offline(self.entries, self.offline_opts)
                 working_entries = off_report.entries
@@ -128,7 +126,7 @@ class AICleanerWorker(QThread):
                 offline_merged = off_report.merged_count
                 offline_changes = [c for c in off_report.changes if c.action in ("removed", "merged")]
                 offline_notes = {
-                    c.start_ms: c
+                    (c.start_ms, c.end_ms, c.after_text): c
                     for c in off_report.changes
                     if c.action == "edited" or (c.action == "keep" and c.reason.startswith(DOUBT))
                 }
@@ -146,11 +144,10 @@ class AICleanerWorker(QThread):
                 )
                 return
 
-            ai_report = proofread_subtitles_with_hybrid_vision(
+            ai_report = proofread_subtitles_with_vision(
                 entries=working_entries,
                 config=self.ai_config,
                 mode=self.ai_mode,
-                polish_rest_with_text=self.polish_rest_with_text,
                 video_path=self.video_path,
                 roi=self.roi,
                 progress_cb=lambda cur, tot, msg: self.progressUpdated.emit(cur, tot, msg),
@@ -161,7 +158,7 @@ class AICleanerWorker(QThread):
             # about a row stays visible: its full old text, and the doubt if the AI did not change the row
             ai_changes: list[CleanChange] = []
             for change in ai_report.changes:
-                note = offline_notes.get(change.start_ms)
+                note = offline_notes.get((change.start_ms, change.end_ms, change.before_text))
                 if note is not None and change.action == "keep" and not change.reason.startswith(DOUBT):
                     change = note
                 elif note is not None and note.action == "edited":
@@ -308,7 +305,7 @@ class SubtitleCleanerDialog(QDialog):
         self.btn_run_offline.clicked.connect(self.on_run_offline)
         off_layout.addWidget(self.btn_run_offline)
 
-        # --- Card 2: Tier 2 Hybrid AI Vision Proofreader ---
+        # --- Card 2: Tier 2 AI Vision Proofreader ---
         ai_card = QFrame()
         ai_card.setObjectName("Card")
         ai_layout = QVBoxLayout(ai_card)
@@ -373,8 +370,7 @@ class SubtitleCleanerDialog(QDialog):
         lbl_mode = QLabel("Chế độ AI")
         lbl_mode.setObjectName("MutedLabel")
         self.combo_ai_mode = QComboBox()
-        self.combo_ai_mode.addItem("Hybrid Vision — Cứu câu mờ/lỗi từ ảnh gốc (Khuyên dùng)", "hybrid")
-        self.combo_ai_mode.addItem("AI Vision Toàn bộ — Đọc ảnh gốc 100% câu", "vision_all")
+        self.combo_ai_mode.addItem("AI Vision Toàn bộ — Đọc ảnh gốc 100% câu (Khuyên dùng)", "vision_all")
         self.combo_ai_mode.addItem("Chỉ AI Văn bản — Nhanh, không gửi ảnh", "text_only")
         self.combo_ai_mode.currentIndexChanged.connect(self._on_ai_mode_changed)
         ai_grid.addWidget(lbl_mode, 3, 0)
@@ -426,13 +422,6 @@ class SubtitleCleanerDialog(QDialog):
         self.chk_pre_offline = QCheckBox("Chạy Lọc Offline trước khi gửi AI (tiết kiệm token && sạch hơn)")
         self.chk_pre_offline.setChecked(True)
         ai_layout.addWidget(self.chk_pre_offline)
-
-        self.chk_polish_text = QCheckBox("Soát nốt lỗi sai dấu ở các câu rõ bằng AI văn bản")
-        self.chk_polish_text.setChecked(True)
-        self.chk_polish_text.setToolTip(
-            "Bật để sạch 99% (tốn thêm ~1-5 lượt gọi text). Tắt nếu làm phim dài muốn tiết kiệm quota tối đa."
-        )
-        ai_layout.addWidget(self.chk_polish_text)
 
         self.lbl_vision_info = QLabel("")
         self.lbl_vision_info.setWordWrap(True)
@@ -582,7 +571,6 @@ class SubtitleCleanerDialog(QDialog):
             self.combo_style_profile,
             self.btn_toggle_keys,
             self.chk_pre_offline,
-            self.chk_polish_text,
             self.btn_run_ai,
             self.btn_stop_ai,
             self.chk_only_changed,
@@ -621,7 +609,7 @@ class SubtitleCleanerDialog(QDialog):
         if data.get("model"):
             self.combo_model.setCurrentText(str(data["model"]))
 
-        ai_mode = str(data.get("ai_mode", "hybrid"))
+        ai_mode = str(data.get("ai_mode", "vision_all"))
         m_idx = self.combo_ai_mode.findData(ai_mode)
         if m_idx >= 0:
             self.combo_ai_mode.setCurrentIndex(m_idx)
@@ -629,8 +617,6 @@ class SubtitleCleanerDialog(QDialog):
         p_idx = self.combo_style_profile.findData(style_profile)
         if p_idx >= 0:
             self.combo_style_profile.setCurrentIndex(p_idx)
-        if isinstance(data.get("polish_rest_with_text"), bool):
-            self.chk_polish_text.setChecked(bool(data["polish_rest_with_text"]))
 
         raw_keys = str(data.get("api_keys_text", ""))
         self._stored_keys_raw = raw_keys
@@ -650,7 +636,6 @@ class SubtitleCleanerDialog(QDialog):
                 "model": self.combo_model.currentText().strip(),
                 "ai_mode": str(self.combo_ai_mode.currentData()),
                 "style_profile": str(self.combo_style_profile.currentData() or "general"),
-                "polish_rest_with_text": bool(self.chk_polish_text.isChecked()),
                 "api_keys_text": self._stored_keys_raw,
                 "watermark_keywords": wm_list,
                 "piece_gap_ms": int(self.spin_merge_gap.value()),
@@ -692,30 +677,21 @@ class SubtitleCleanerDialog(QDialog):
             self.combo_model.setCurrentText("qwen2.5:7b")
 
     def _on_ai_mode_changed(self) -> None:
-        mode = str(self.combo_ai_mode.currentData() or "hybrid")
-        self.chk_polish_text.setVisible(mode == "hybrid")
-        if mode == "text_only":
+        if self.combo_ai_mode.currentData() == "text_only":
             self.lbl_vision_info.setVisible(False)
             return
 
         total = len(self._orig_entries)
         with_crops = sum(1 for e in self._orig_entries if e.crop_jpeg is not None)
-        suspects = sum(1 for e in self._orig_entries if is_suspect_for_vision(e))
-        est_sheets = max(1, (suspects + 15) // 16) if suspects else 0
-        all_sheets = max(1, (total + 15) // 16) if total else 0
+        requests = (total + 15) // 16
 
         if with_crops > 0:
-            if mode == "hybrid":
-                self.lbl_vision_info.setText(
-                    f"Đã có ảnh màu gốc trong RAM ({with_crops}/{total} dòng) — ước tính gửi {suspects} câu mờ/lỗi (~{est_sheets} tấm ảnh ghép)."
-                )
-            else:
-                self.lbl_vision_info.setText(
-                    f"Đã có ảnh màu gốc trong RAM ({with_crops}/{total} dòng) — chế độ Toàn bộ sẽ gửi ~{all_sheets} tấm ảnh ghép."
-                )
+            self.lbl_vision_info.setText(
+                f"Đã có ảnh màu gốc trong RAM ({with_crops}/{total} dòng) — sẽ gửi hết, mỗi câu một ảnh (~{requests} lượt gọi AI)."
+            )
         elif self._video_path:
             self.lbl_vision_info.setText(
-                f"File video đang mở: app sẽ tự cắt ảnh màu gốc trực tiếp từ video cho {suspects if mode == 'hybrid' else total} dòng cần Vision đọc lại."
+                f"File video đang mở: app sẽ tự cắt ảnh màu gốc trực tiếp từ video cho {total} dòng."
             )
         else:
             self.lbl_vision_info.setText(
@@ -816,13 +792,12 @@ class SubtitleCleanerDialog(QDialog):
         self.ai_progress.setValue(0)
         self.ai_progress.setFormat("Đang kết nối AI...")
 
-        ai_mode = str(self.combo_ai_mode.currentData() or "hybrid")
+        ai_mode = str(self.combo_ai_mode.currentData() or "vision_all")
         self._ai_worker = AICleanerWorker(
             self._orig_entries,
             cfg,
             off_opts,
             ai_mode=ai_mode,
-            polish_rest_with_text=self.chk_polish_text.isChecked(),
             video_path=self._video_path,
             roi=self._roi,
             parent=self,

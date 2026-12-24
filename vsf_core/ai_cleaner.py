@@ -21,6 +21,7 @@ import requests
 
 from vsf_core.cleaner import (
     CLEAR_CONFIDENCE,
+    DASHES,
     DOUBT,
     CleanChange,
     CleanReport,
@@ -208,6 +209,21 @@ def _take_spelling_only(orig_text: str, new_text: str) -> str:
     return "".join(out)
 
 
+_DOTS_RE = re.compile(r"\.{3,}|…")
+
+
+def take_dots(text: str, seen: str) -> str:
+    """`text` with the ellipses of `seen`, what an AI read in the picture, where the scan saw one or two dots of them."""
+    pieces = re.split(r"(\s+)", text)
+    words = seen.split()
+    if len([p for p in pieces if p.strip()]) != len(words):
+        return text
+    for i, piece in enumerate(pieces):
+        if piece.strip() and _DOTS_RE.search(_TOKEN_RE.match(words.pop(0)).group(3)):
+            pieces[i] = re.sub(r"(?<!\.)\.{1,2}$", "...", piece)
+    return "".join(pieces)
+
+
 @dataclass(slots=True)
 class Verdict:
     """What becomes of one line after the AI answered."""
@@ -215,9 +231,10 @@ class Verdict:
     action: str  # "keep" | "edit" | "drop"
     text: str
     refused: bool = False  # the AI wanted something that could lose a line
+    wanted: str = ""  # what it read, where that may be right after all: worth a second look at the picture
 
 
-def _parse_answers(count: int, answers: list[dict[str, Any]]) -> tuple[dict[int, tuple[str, bool]], bool]:
+def parse_answers(count: int, answers: list[dict[str, Any]]) -> tuple[dict[int, tuple[str, bool]], bool]:
     """({id: (text, drop)}, complete); complete = every id was answered exactly once."""
     parsed: list[tuple[int, str, bool]] = []
     for obj in answers:
@@ -257,6 +274,19 @@ def _is_neighbours_text(rows: list[SubtitleEntry], i: int, new_text: str) -> boo
     return False
 
 
+def _may_be_the_same_line(row: SubtitleEntry, own: str, text: str) -> bool:
+    """
+    The scan can garble several words of a line that still looks clean ("Hộ Nguyên" -> "Hồ Nai vên"). An answer with
+    more words has those of another line on the picture, with fewer it may have lost one.
+    """
+    return (
+        not is_certain(row)
+        and same_line(own, text)
+        and len(_letters(text)) >= len(_letters(own))
+        and len(_ai_words(text)) <= len(_ai_words(own)) + 1
+    )
+
+
 def judge_ai_answers(
     rows: list[SubtitleEntry], answers: list[dict[str, Any]], has_image: bool
 ) -> tuple[list[Verdict | None], str]:
@@ -264,7 +294,7 @@ def judge_ai_answers(
     Check the answer to one request against what the OCR read. Returns one verdict per row (None = no usable
     answer) and a warning ("" = none). Nothing that was read clearly is ever dropped here.
     """
-    by_id, complete = _parse_answers(len(rows), answers)
+    by_id, complete = parse_answers(len(rows), answers)
 
     # The clear lines of the batch tell whether the AI answered the right question at all
     clear = [
@@ -283,6 +313,8 @@ def judge_ai_answers(
             continue
         text, drop = by_id[i + 1]
         own = _without_watermark(row.text)
+        if "\n" not in text and not own.startswith(DASHES):
+            text = text.lstrip("".join(DASHES) + " ")  # on the picture it tells two speakers apart, who have a row each
         nothing = drop or not text
         if nothing and row.text.strip():
             # An answer with missing or double ids may have slipped, so it may not remove anything but credits
@@ -292,12 +324,18 @@ def judge_ai_answers(
         else:
             allowed = not _is_neighbours_text(rows, i, text)
         if not allowed or not ai_change_is_safe(row.text, text, nothing, has_image, row.confidence):
-            verdicts.append(Verdict("keep", row.text, refused=True))
+            again = has_image and allowed and not nothing and _may_be_the_same_line(row, own, text)
+            verdicts.append(Verdict("keep", row.text, refused=True, wanted=text if again else ""))
         elif nothing:
             verdicts.append(Verdict("drop", ""))
         else:
-            if read_clearly(row.text, row.confidence):
+            seen = text
+            if has_image and is_certain(row) and own == row.text.strip():
+                text = row.text  # the scan saw every frame of it, the AI a single picture
+            elif read_clearly(row.text, row.confidence):
                 text = _take_spelling_only(own if own and len(own.split()) == len(text.split()) else row.text, text)
+            if has_image and read_clearly(row.text, row.confidence):
+                text = take_dots(text, seen)
             verdicts.append(Verdict("keep" if text == row.text else "edit", text))
     return verdicts, ""
 
@@ -544,13 +582,15 @@ def _call_gemini_batch(
     notices: list[str] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     status_cb: Callable[[str], None] | None = None,
-    image_jpeg: bytes | None = None,
+    pictures: list[tuple[str, bytes]] | None = None,
     system_prompt: str | None = None,
     user_prompt_override: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Send one text or vision batch to Gemini generateContent API.
 
+    - `pictures` are (what is said about it, JPEG): Gemini spends the same number of tokens on every picture,
+      however large, so one picture per line shows the accents and a sheet of many lines blurs them.
     - Automatically rotates across `api_keys` on HTTP 429 / 403 / 503.
     - Retries transient HTTP 503/500/502/504 high-demand spikes with cancellable backoff.
     - If Google returns HTTP 404 recommending a replacement model
@@ -566,16 +606,10 @@ def _call_gemini_batch(
         f"{json.dumps(batch_payload, ensure_ascii=False)}"
     )
     user_parts: list[dict[str, Any]] = [{"text": user_prompt}]
-    if image_jpeg is not None:
-        user_parts.append(
-            {
-                "inlineData": {
-                    "mimeType": "image/jpeg",
-                    "data": base64.b64encode(image_jpeg).decode("ascii"),
-                }
-            }
-        )
-    body = {
+    for label, jpeg in pictures or []:
+        user_parts.append({"text": label})
+        user_parts.append({"inlineData": {"mimeType": "image/jpeg", "data": base64.b64encode(jpeg).decode("ascii")}})
+    body: dict[str, Any] = {
         "systemInstruction": {"parts": [{"text": system_prompt or build_ai_system_prompt(config)}]},
         "contents": [{"role": "user", "parts": user_parts}],
         "generationConfig": {
@@ -592,6 +626,11 @@ def _call_gemini_batch(
         model_id = model_ref[0] or DEFAULT_GEMINI_MODELS[0]
         tried_models.add(model_id)
         url = f"{GEMINI_API_ROOT}/models/{model_id}:generateContent"
+        if pictures:
+            # Up to Gemini 2.5 MEDIUM means 256 tokens a picture, too few for accents. Since Gemini 3 it is 560:
+            # a whole film read as well with them as with the 1120 of HIGH, for half the tokens.
+            level = "HIGH" if re.match(r"gemini-[12]\b", model_id) else "MEDIUM"
+            body["generationConfig"]["mediaResolution"] = f"MEDIA_RESOLUTION_{level}"
 
         n_keys = len(config.api_keys)
         last_error = ""
@@ -622,7 +661,7 @@ def _call_gemini_batch(
                     data = resp.json()
                     candidates = data.get("candidates") or []
                     if not candidates:
-                        raise RuntimeError("Gemini trả về rỗng (không có candidates).")
+                        raise ValueError("Gemini trả về rỗng (không có candidates).")
                     parts = candidates[0].get("content", {}).get("parts", [])
                     text_out = "".join(str(p.get("text", "")) for p in parts)
                     return _extract_json_array(text_out)

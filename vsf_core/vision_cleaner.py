@@ -1,18 +1,20 @@
 """
-Hybrid AI Vision subtitle cleaner using numbered RGB contact-sheet image strips.
+AI Vision subtitle cleaner: an AI reads the subtitles once more from their pictures.
 
-Preserves untouched color subtitle crops in lightweight RAM JPEG (~12 KB/line),
-identifies low-confidence / garbled OCR cues, stitches up to 16 strips into a single
-high-contrast numbered contact sheet (#1..#16), and asks Gemini / OpenAI-compatible
-Vision models to read the original pixels directly with 100% timestamp preservation.
+Keeps the untouched colour crop of every line in RAM (JPEG, ~55 KB) and sends them all: to Gemini one sharp
+picture per line, to OpenAI-compatible servers (which may take only one picture) a numbered contact sheet of up
+to 16 lines. The letters of a line that the scan is certain of never change, those of a line that reads well only
+when the AI says the same after a second look; timestamps never change.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import re
 import threading
 from typing import Callable
+import unicodedata
 import cv2
 import numpy as np
 
@@ -26,18 +28,25 @@ from vsf_core.ai_cleaner import (
     _cancellable_sleep,
     Verdict,
     build_ai_report,
-    is_certain,
     judge_ai_answers,
+    parse_answers,
     proofread_subtitles_with_ai,
+    take_dots,
 )
-from vsf_core.cleaner import CleanReport, vietnamese_cleanliness_score
+from vsf_core.cleaner import DOUBT, CleanReport, read_clearly, vietnamese_cleanliness_score
 from vsf_core.models import ROIBox, SubtitleEntry
+from vsf_core.original_detector import ABOVE
 
+_ONE_PICTURE_PER_LINE = "Đầu vào là N ảnh phụ đề màu gốc, mỗi ảnh là một dải, ngay trước mỗi ảnh có ghi số thứ tự của nó (#1, #2, ..., #N)."
+_ONE_SHEET = (
+    "Đầu vào là MỘT tấm ảnh ghép dọc gồm nhiều dải phụ đề màu gốc, mỗi dải có số thứ tự đánh dấu màu vàng ở cột bên trái "
+    "(#1, #2, ..., #N) và vạch ngăn màu xanh dương giữa các hàng."
+)
 _VISION_SYSTEM_PROMPT = """Bạn là chuyên gia đọc phụ đề phim (Hardsub Vision OCR) siêu chính xác.
-Đầu vào là MỘT tấm ảnh ghép dọc gồm nhiều dải phụ đề màu gốc, mỗi dải có số thứ tự đánh dấu màu vàng ở cột bên trái (#1, #2, ..., #N) và vạch ngăn màu xanh dương giữa các hàng.
+{layout}
 
 Quy tắc bắt buộc:
-1. Nhìn trực tiếp từng dải ảnh màu gốc theo ĐÚNG số thứ tự #1 đến #N và chép lại chính xác câu phụ đề xuất hiện trong dải đó.
+1. Nhìn trực tiếp từng dải ảnh màu gốc theo ĐÚNG số thứ tự #1 đến #N và chép lại chính xác câu phụ đề xuất hiện trong dải đó. Nhìn kỹ từng dấu (sắc, huyền, hỏi, ngã, nặng, mũ, móc): chép đúng dấu thấy trên ảnh, không đoán theo nghĩa. Dòng chữ Trung Quốc là bản gốc, không chép.
 2. Gõ chuẩn dấu câu, chính tả, tách từ tự nhiên, giữ đúng dấu ba chấm "..." nếu trên ảnh có "...", KHÔNG thêm dấu chấm/phẩy cuối câu nếu trên ảnh không có, và giữ nguyên ngôn ngữ gốc (không dịch).
 3. Nếu một dải ảnh KHÔNG có phụ đề, chỉ có nhiễu nền, hoặc chỉ chứa logo/watermark/tên miền web phim (ví dụ "Vietsub bởi...", "Subteam...") -> đặt "drop": true và "text": "". Có chữ phụ đề nhưng không đọc được -> "drop": false và "text": "".
 4. Nếu một dải vừa có câu thoại vừa dính watermark web phim -> chỉ giữ câu thoại, bỏ watermark.
@@ -45,10 +54,16 @@ Quy tắc bắt buộc:
 6. Chỉ trả về duy nhất một mảng JSON hợp lệ theo mẫu:
 [{"id": 1, "text": "câu phụ đề đọc từ dải #1", "drop": false}]"""
 
+_SECOND_LOOK_PROMPT = """Bạn là chuyên gia soi dấu tiếng Việt trên ảnh phụ đề phim.
+{layout}
+Mỗi dải có hai cách đọc chỉ khác nhau vài chữ hoặc vài dấu. Phóng to chỗ khác nhau, nhìn hình dạng nét chữ và dấu trên ảnh rồi chọn cách đọc ĐÚNG VỚI ẢNH, không chọn theo nghĩa.
+Chỉ trả về một mảng JSON đủ N phần tử, "text" là nguyên văn cách đọc được chọn, để "" nếu ảnh không đủ rõ:
+[{"id": 1, "text": "cách đọc đúng với dải #1"}]"""
+
 
 def build_vision_system_prompt(config: AICleanerConfig) -> str:
     """Compose the Vision OCR system prompt from generic core rules + optional profile/custom notes."""
-    parts = [_VISION_SYSTEM_PROMPT]
+    parts = [_with_layout(_VISION_SYSTEM_PROMPT, config)]
     profile_rule = AI_STYLE_PROFILES.get(config.style_profile, ("", ""))[1].strip()
     if profile_rule:
         parts.append(profile_rule)
@@ -58,12 +73,20 @@ def build_vision_system_prompt(config: AICleanerConfig) -> str:
     return "\n\n".join(parts)
 
 
+def _with_layout(prompt: str, config: AICleanerConfig) -> str:
+    return prompt.replace("{layout}", _ONE_PICTURE_PER_LINE if config.provider == "gemini" else _ONE_SHEET)
+
+
 def encode_crop_jpeg(
     bgr_img: np.ndarray | None,
-    max_width: int = 960,
-    quality: int = 88,
+    max_width: int = 1920,
+    quality: int = 90,
 ) -> bytes | None:
-    """Compress a BGR subtitle crop into lightweight JPEG bytes (~10-15 KB) for RAM caching."""
+    """
+    Compress a BGR subtitle crop into JPEG bytes (~55 KB) for RAM caching.
+
+    The accents of a 1080p film are 4 to 8 pixels high: at half the size an AI takes "Âm" for "Ấm".
+    """
     if bgr_img is None or bgr_img.size == 0:
         return None
     h, w = bgr_img.shape[:2]
@@ -77,15 +100,24 @@ def encode_crop_jpeg(
     return buf.tobytes() if ok else None
 
 
+def crop_of_cue(frame: np.ndarray, roi: ROIBox, text: str) -> np.ndarray:
+    """The region of `frame`, higher for a `text` of two rows: these grow upwards, out of a region that fits one."""
+    height, width = frame.shape[:2]
+    x1, y1, x2, y2 = roi.to_pixel_rect(width, height)
+    if "\n" in text.strip():
+        y1 = max(0, y1 - round(ABOVE * height))
+    return frame[y1:y2, x1:x2]
+
+
 def extract_missing_crops_from_video(
     entries: list[SubtitleEntry],
     video_path: str | Path,
     roi: ROIBox,
-    max_width: int = 960,
+    max_width: int = 1920,
 ) -> int:
     """
     Fill missing `crop_jpeg` on entries by seeking once through `video_path` at each cue's midpoint.
-    Enables Hybrid Vision even when the user loaded an existing Video + imported .SRT!
+    Enables AI Vision even when the user loaded an existing Video + imported .SRT!
     """
     missing = [e for e in entries if e.crop_jpeg is None]
     if not missing:
@@ -101,7 +133,6 @@ def extract_missing_crops_from_video(
         frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         if frame_w < 16 or frame_h < 16:
             return 0
-        x1, y1, x2, y2 = roi.to_pixel_rect(frame_w, frame_h)
 
         for entry in missing:
             mid_ms = (entry.start_ms + max(entry.start_ms, entry.end_ms)) // 2
@@ -109,8 +140,7 @@ def extract_missing_crops_from_video(
             ok, frame = cap.read()
             if not ok or frame is None:
                 continue
-            crop = frame[y1:y2, x1:x2]
-            jpg = encode_crop_jpeg(crop, max_width=max_width)
+            jpg = encode_crop_jpeg(crop_of_cue(frame, roi, entry.text), max_width=max_width)
             if jpg is not None:
                 entry.crop_jpeg = jpg
                 extracted += 1
@@ -229,11 +259,30 @@ def build_contact_sheet_jpeg(
     return encoded.tobytes()
 
 
-def proofread_subtitles_with_hybrid_vision(
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _words(text: str) -> str:
+    """Letters and accents only: two readings with equal words differ at most in marks and capitals."""
+    return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFC", text).lower()).strip()
+
+
+def _needs_a_second_look(entry: SubtitleEntry, verdict: Verdict) -> bool:
+    """The AI reads other words than the scan in a line that reads well, or words too different to believe at once."""
+    if verdict.refused:
+        return bool(verdict.wanted)
+    return (
+        verdict.action == "edit"
+        and read_clearly(entry.text, entry.confidence)
+        and _words(verdict.text) != _words(entry.text)
+    )
+
+
+def proofread_subtitles_with_vision(
     entries: list[SubtitleEntry],
     config: AICleanerConfig,
-    mode: str = "hybrid",  # "hybrid" | "vision_all" | "text_only"
-    polish_rest_with_text: bool = True,
+    mode: str = "vision_all",  # "vision_all" | "text_only"
     video_path: str | Path | None = None,
     roi: ROIBox | None = None,
     vision_batch_size: int = 16,
@@ -241,12 +290,10 @@ def proofread_subtitles_with_hybrid_vision(
     should_cancel: Callable[[], bool] | None = None,
 ) -> CleanReport:
     """
-    Two-tier Hybrid AI Vision cleaner:
+    AI cleaner:
       - `mode="text_only"`: delegates directly to `proofread_subtitles_with_ai`.
-      - `mode="hybrid"`: selects suspect (low-confidence/noisy/garbled) cues, stitches their
-        untouched color RGB crops into numbered contact sheets (16 rows/image), re-reads them
-        with Vision AI, and optionally polishes the remaining clean cues with 1 lightweight text pass.
-      - `mode="vision_all"`: sends color contact sheets for ALL cues to Vision AI (~99% accuracy).
+      - `mode="vision_all"`: sends the pictures of ALL cues to the Vision AI.
+    What the AI wants to change in a line that reads well is asked again (`_confirm`).
     """
     if not entries:
         return CleanReport(entries=[], changes=[])
@@ -259,25 +306,19 @@ def proofread_subtitles_with_hybrid_vision(
             should_cancel=should_cancel,
         )
 
-    # 1. Decide which entries go to Vision AI
-    if mode == "vision_all":
-        candidate_indices = list(range(len(entries)))
-    else:
-        candidate_indices = [i for i, e in enumerate(entries) if is_suspect_for_vision(e)]
-
-    # 2. Fill missing crops from video if user opened Video + imported .SRT
-    if candidate_indices and video_path is not None and roi is not None:
-        missing_targets = [entries[i] for i in candidate_indices if entries[i].crop_jpeg is None]
+    # 1. Fill missing crops from video if user opened Video + imported .SRT
+    if video_path is not None and roi is not None:
+        missing_targets = [e for e in entries if e.crop_jpeg is None]
         if missing_targets:
             if progress_cb:
                 progress_cb(0, 1, f"Đang cắt {len(missing_targets)} ảnh màu gốc từ video...")
             extract_missing_crops_from_video(missing_targets, video_path, roi)
 
-    vision_indices = [i for i in candidate_indices if entries[i].crop_jpeg is not None]
+    vision_indices = [i for i, e in enumerate(entries) if e.crop_jpeg is not None]
     warnings: list[str] = []
 
     # Graceful fallback if no images are available at all (e.g. .SRT imported without opening video)
-    if not vision_indices and candidate_indices:
+    if not vision_indices:
         warnings.append(
             "ℹ️ Chưa có ảnh màu gốc trong RAM (hãy quét lại hoặc mở kèm file Video gốc) — tự chuyển sang chế độ AI Văn bản."
         )
@@ -290,28 +331,18 @@ def proofread_subtitles_with_hybrid_vision(
         fallback_rep.warnings = warnings + fallback_rep.warnings
         return fallback_rep
 
-    # 3. Compute total progress steps (Vision sheets + optional text batches)
+    # 2. Compute total progress steps
     v_batch = max(4, min(20, int(vision_batch_size)))
-    total_vision_batches = (len(vision_indices) + v_batch - 1) // v_batch if vision_indices else 0
-
-    will_run_text_rest = (mode == "hybrid") and polish_rest_with_text
-    in_vision = set(vision_indices)
-    prelim_rest_count = (
-        sum(1 for i, e in enumerate(entries) if i not in in_vision and e.text.strip() and not is_certain(e))
-        if will_run_text_rest
-        else 0
-    )
-    t_batch_size = max(5, min(80, int(config.batch_size)))
-    est_text_batches = (prelim_rest_count + t_batch_size - 1) // t_batch_size if prelim_rest_count > 0 else 0
-    total_steps = max(1, total_vision_batches + est_text_batches)
+    total_vision_batches = (len(vision_indices) + v_batch - 1) // v_batch
+    total_steps = total_vision_batches
 
     active_model = [config.model.strip() or (DEFAULT_GEMINI_MODELS[0] if config.provider == "gemini" else "qwen2.5vl:7b")]
 
     vision_verdicts: dict[int, Verdict] = {}
     fatal_config_error = False
 
-    # 4. Run Contact-Sheet Vision batches. Gemini: one worker per API key (each key keeps its own
-    # inter-batch pacing), so 5 keys read ~5 sheets at once. Other providers (often a local
+    # 3. Run the Vision batches. Gemini: one worker per API key (each key keeps its own
+    # inter-batch pacing), so 5 keys read ~5 batches at once. Other providers (often a local
     # Ollama) stay sequential.
     n_workers = 1
     if config.provider == "gemini":
@@ -320,6 +351,56 @@ def proofread_subtitles_with_hybrid_vision(
     stop_flag = [False]  # set on cancel or fatal config error
     done_count = [0]
 
+    def _ask(pictures: list[tuple[str, bytes]], system_prompt: str, user_prompt: str, key_cursor: list[int]) -> list[dict]:
+        """The answer of the Vision AI to one request about `pictures` = (what is said about it, JPEG)."""
+        if config.provider == "gemini":
+            return _call_gemini_batch(
+                batch_payload=[],
+                config=config,
+                key_cursor=key_cursor,
+                active_model=active_model,
+                notices=warnings,
+                should_cancel=should_cancel,
+                status_cb=(lambda msg: progress_cb(done_count[0] + 1, total_steps, msg)) if progress_cb else None,
+                pictures=pictures,
+                system_prompt=system_prompt,
+                user_prompt_override=user_prompt,
+            )
+        notes = [label for label, _ in pictures if not label[1:].isdigit()]
+        return _call_openai_compat_batch(
+            batch_payload=[],
+            config=config,
+            key_cursor=key_cursor,
+            image_jpeg=build_contact_sheet_jpeg([(k, jpeg) for k, (_, jpeg) in enumerate(pictures, start=1)]),
+            system_prompt=system_prompt,
+            user_prompt_override="\n".join([user_prompt, *notes]),
+            should_cancel=should_cancel,
+        )
+
+    def _pause() -> bool:
+        """Wait as long as one API key has to rest between two requests. True = cancelled."""
+        if config.provider == "gemini" and config.inter_batch_delay_sec > 0:
+            if _cancellable_sleep(float(config.inter_batch_delay_sec), should_cancel):
+                stop_flag[0] = True
+        return stop_flag[0]
+
+    def _read(rows: list[int], key_cursor: list[int]) -> str:
+        """Ask about the pictures of `rows` and keep the usable answers. Returns what went wrong ("" = nothing)."""
+        pictures = [(f"#{k}", entries[i].crop_jpeg or b"") for k, i in enumerate(rows, start=1)]
+        user_prompt = (
+            f"Ngôn ngữ phụ đề chính: {config.language_hint}.\n"
+            f"Hãy đọc chính xác {len(rows)} dải phụ đề đánh số từ #1 đến #{len(rows)} trong ảnh đính kèm "
+            f"và trả về đúng {len(rows)} phần tử JSON theo id từ 1 đến {len(rows)}."
+        )
+        try:
+            ai_items = _ask(pictures, build_vision_system_prompt(config), user_prompt, key_cursor)
+        except ValueError as exc:  # no list of answers
+            return f"AI trả lời hỏng ({exc})"
+        verdicts, warning = judge_ai_answers([entries[i] for i in rows], ai_items, has_image=True)
+        with state_lock:
+            vision_verdicts.update((i, v) for i, v in zip(rows, verdicts) if v is not None)
+        return warning or ("AI bỏ sót câu" if None in verdicts else "")
+
     def _run_sheet(vb_idx: int, key_cursor: list[int]) -> None:
         nonlocal fatal_config_error
         chunk_indices = vision_indices[vb_idx * v_batch : (vb_idx + 1) * v_batch]
@@ -327,52 +408,19 @@ def proofread_subtitles_with_hybrid_vision(
             progress_cb(
                 done_count[0] + 1,
                 total_steps,
-                f"👁 AI Vision đang đọc ảnh ghép {vb_idx + 1}/{total_vision_batches} ({len(chunk_indices)} câu — {active_model[0]})...",
+                f"👁 AI Vision đang đọc ảnh, lượt {vb_idx + 1}/{total_vision_batches} ({len(chunk_indices)} câu — {active_model[0]})...",
             )
 
-        sheet_items: list[tuple[int, bytes]] = []
-        for local_id, orig_idx in enumerate(chunk_indices, start=1):
-            jpg = entries[orig_idx].crop_jpeg
-            assert jpg is not None
-            sheet_items.append((local_id, jpg))
-
-        contact_jpeg = build_contact_sheet_jpeg(sheet_items)
-        user_prompt = (
-            f"Ngôn ngữ phụ đề chính: {config.language_hint}.\n"
-            f"Hãy đọc chính xác {len(chunk_indices)} dải phụ đề đánh số từ #1 đến #{len(chunk_indices)} trong ảnh ghép đính kèm "
-            f"và trả về đúng {len(chunk_indices)} phần tử JSON theo id từ 1 đến {len(chunk_indices)}."
-        )
-
         try:
-            if config.provider == "gemini":
-                ai_items = _call_gemini_batch(
-                    batch_payload=[],
-                    config=config,
-                    key_cursor=key_cursor,
-                    active_model=active_model,
-                    notices=warnings,
-                    should_cancel=should_cancel,
-                    status_cb=(lambda msg: progress_cb(done_count[0] + 1, total_steps, msg)) if progress_cb else None,
-                    image_jpeg=contact_jpeg,
-                    system_prompt=build_vision_system_prompt(config),
-                    user_prompt_override=user_prompt,
+            problem = _read(chunk_indices, key_cursor)
+            if problem and not _pause():  # an AI rarely slips twice in the same place
+                left = [i for i in chunk_indices if i not in vision_verdicts]
+                problem = _read(left, key_cursor)
+            left = [i for i in chunk_indices if i not in vision_verdicts]
+            if left:
+                warnings.append(
+                    f"Lượt đọc ảnh {vb_idx + 1}/{total_vision_batches}: {problem}, giữ nguyên chữ quét của {len(left)} câu."
                 )
-            else:
-                ai_items = _call_openai_compat_batch(
-                    batch_payload=[],
-                    config=config,
-                    key_cursor=key_cursor,
-                    image_jpeg=contact_jpeg,
-                    system_prompt=build_vision_system_prompt(config),
-                    user_prompt_override=user_prompt,
-                    should_cancel=should_cancel,
-                )
-
-            verdicts, warning = judge_ai_answers([entries[i] for i in chunk_indices], ai_items, has_image=True)
-            if warning:
-                warnings.append(f"Ảnh ghép Vision {vb_idx + 1}/{total_vision_batches}: {warning}.")
-            with state_lock:
-                vision_verdicts.update((i, v) for i, v in zip(chunk_indices, verdicts) if v is not None)
 
         except FatalAIConfigError as exc:
             with state_lock:
@@ -381,7 +429,7 @@ def proofread_subtitles_with_hybrid_vision(
                 fatal_config_error = True
                 stop_flag[0] = True
         except Exception as exc:
-            warnings.append(f"Ảnh ghép Vision {vb_idx + 1}/{total_vision_batches} giữ nguyên bản gốc do lỗi: {exc}")
+            warnings.append(f"Lượt đọc ảnh {vb_idx + 1}/{total_vision_batches} giữ nguyên bản gốc do lỗi: {exc}")
         finally:
             with state_lock:
                 done_count[0] += 1
@@ -395,10 +443,8 @@ def proofread_subtitles_with_hybrid_vision(
             if should_cancel and should_cancel():
                 stop_flag[0] = True
                 return
-            if n > 0 and config.provider == "gemini" and config.inter_batch_delay_sec > 0:
-                if _cancellable_sleep(float(config.inter_batch_delay_sec), should_cancel):
-                    stop_flag[0] = True
-                    return
+            if n > 0 and _pause():
+                return
             _run_sheet(vb_idx, key_cursor)
 
     if total_vision_batches:
@@ -408,47 +454,48 @@ def proofread_subtitles_with_hybrid_vision(
         if stop_flag[0] and not fatal_config_error:
             warnings.append("Đã dừng AI Vision giữa chừng theo yêu cầu.")
 
-    # 5. Optional lightweight AI Text polish on remaining cues that Vision didn't already process
+    # 4. A second look at what the AI wants to change in lines that read well: it misreads accents too
+    doubts: dict[int, str] = {}
+    asked = [] if fatal_config_error else [i for i, v in vision_verdicts.items() if _needs_a_second_look(entries[i], v)]
+
+    def _confirm(rows: list[int], key_cursor: list[int]) -> None:
+        """Both spellings and the picture: only what the AI chooses now as well is taken."""
+        choices = [(entries[i].text, vision_verdicts[i].wanted or vision_verdicts[i].text) for i in rows]
+        chosen: dict[int, tuple[str, bool]] = {}
+        try:
+            if not stop_flag[0] and not (should_cancel and should_cancel()):
+                pictures = []
+                for k, (i, pair) in enumerate(zip(rows, choices), start=1):
+                    one, two = pair if k % 2 else pair[::-1]  # no side is always the first
+                    pictures.append((f"#{k}: “{_one_line(one)}” hay “{_one_line(two)}”?", entries[i].crop_jpeg or b""))
+                system = _with_layout(_SECOND_LOOK_PROMPT, config)
+                prompt = f"Có {len(rows)} dải, đánh số từ #1 đến #{len(rows)}. Mỗi dải chọn đúng một trong hai cách đọc."
+                chosen, _ = parse_answers(len(rows), _ask(pictures, system, prompt, key_cursor))
+        except Exception as exc:
+            warnings.append(f"Không nhìn lại được {len(rows)} câu AI muốn đổi, đã giữ chữ quét: {exc}")
+        for k, (i, (scanned, answered)) in enumerate(zip(rows, choices), start=1):
+            final = _words(chosen.get(k, ("", False))[0])
+            if final == _words(answered):
+                vision_verdicts[i] = Verdict("edit", answered)
+                continue
+            if vision_verdicts[i].refused:
+                continue
+            kept = take_dots(scanned, answered)
+            vision_verdicts[i] = Verdict("keep" if kept == scanned else "edit", kept)
+            if final != _words(scanned):
+                doubts[i] = f"{DOUBT}: AI đọc là “{_one_line(answered)}” nhưng nhìn lại thì không chắc, đã giữ"
+
+    if asked:
+        if progress_cb:
+            progress_cb(total_vision_batches, total_steps, f"👁 AI Vision đang nhìn lại {len(asked)} câu muốn đổi...")
+        for n, first in enumerate(range(0, len(asked), v_batch)):
+            _confirm(asked[first : first + v_batch], [n])
+
     outcomes: dict[int, tuple[Verdict | None, str, float | None]] = {}
     reasons = {"edit": "👁 AI Vision đọc ảnh gốc", "drop": "👁 AI Vision xóa rác/trống", "keep": "Giữ nguyên"}
     for i, verdict in vision_verdicts.items():
-        outcomes[i] = (verdict, reasons[verdict.action], 0.99)  # now read from the picture by a second reader
-    if will_run_text_rest and not fatal_config_error and not (should_cancel and should_cancel()):
-        rest_indices = [i for i in range(len(entries)) if i not in vision_verdicts]
-        if rest_indices:
-            rest_entries = [entries[i] for i in rest_indices]
-            rest_cfg = AICleanerConfig(
-                provider=config.provider,
-                api_keys=list(config.api_keys),
-                model=active_model[0],
-                base_url=config.base_url,
-                batch_size=config.batch_size,
-                language_hint=config.language_hint,
-                style_profile=config.style_profile,
-                custom_instructions=config.custom_instructions,
-                timeout_sec=config.timeout_sec,
-                max_transient_retries=config.max_transient_retries,
-                retry_delay_sec=config.retry_delay_sec,
-                inter_batch_delay_sec=config.inter_batch_delay_sec,
-            )
-
-            def _rest_progress(cur: int, tot: int, msg: str) -> None:
-                if progress_cb:
-                    progress_cb(total_vision_batches + cur, total_vision_batches + tot, f"📝 Soát dấu phần còn lại: {msg}")
-
-            text_rep = proofread_subtitles_with_ai(
-                entries=rest_entries,
-                config=rest_cfg,
-                progress_cb=_rest_progress,
-                should_cancel=should_cancel,
-            )
-            if text_rep.used_model:
-                active_model[0] = text_rep.used_model
-            warnings.extend(text_rep.warnings)
-
-            # One change per row, in the same order as rest_entries
-            back = {"removed": "drop", "edited": "edit", "keep": "keep"}
-            for i, ch in zip(rest_indices, text_rep.changes):
-                outcomes[i] = (Verdict(back[ch.action], ch.after_text), ch.reason, None)
+        # Now read from the picture by a second reader
+        read_twice = max(0.99, entries[i].confidence)
+        outcomes[i] = (verdict, doubts[i], None) if i in doubts else (verdict, reasons[verdict.action], read_twice)
 
     return build_ai_report(entries, outcomes, warnings, active_model[0])

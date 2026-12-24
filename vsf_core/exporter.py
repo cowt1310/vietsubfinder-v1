@@ -70,6 +70,7 @@ def parse_srt(content: str) -> list[SubtitleEntry]:
                     start_ms=start_ms,
                     end_ms=end_ms,
                     text=text,
+                    confidence=0.99,  # nobody measured it, so an AI may correct the line
                 )
             )
     return entries

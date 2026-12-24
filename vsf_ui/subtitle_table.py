@@ -188,17 +188,6 @@ class SubtitleTableWidget(QTableWidget):
         self._update_jump_button()
         self.countChanged.emit(self.rowCount())
 
-    def update_last_entry(self, entry: SubtitleEntry) -> None:
-        if self.rowCount() == 0:
-            self.add_entry(entry)
-            return
-        self._updating_programmatically = True
-        try:
-            row = self.rowCount() - 1
-            self._populate_row(row, entry)
-        finally:
-            self._updating_programmatically = False
-
     def _populate_row(self, row: int, entry: SubtitleEntry) -> None:
         idx_item = QTableWidgetItem(str(row + 1))
         idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 import queue
@@ -15,12 +15,18 @@ import cv2
 import numpy as np
 
 from vsf_core import workload
-from vsf_core.cleaner import is_piece_of, strip_vietnamese_accents, vietnamese_cleanliness_score
+from vsf_core.cleaner import (
+    CLEAR_CONFIDENCE,
+    DASHES,
+    is_piece_of,
+    strip_vietnamese_accents,
+    vietnamese_cleanliness_score,
+)
 from vsf_core.detector import apply_kmeans_text_filter, iter_subtitle_segments
 from vsf_core.models import CandidateSegment, ScanConfig, SubtitleEntry, ms_to_srt_timestamp
 from vsf_core.ocr_engine import SubtitleOCREngine
 from vsf_core.original_detector import iter_original_segments
-from vsf_core.stable_reader import LineRead, join_lines
+from vsf_core.stable_reader import LineRead, join_lines, rows_of
 from vsf_core.static_overlay import StaticOverlay, learn_static_overlay
 from vsf_core.subtitle_layout import SubtitleLayout
 from vsf_core.vi_spelling import unknown_words
@@ -29,6 +35,7 @@ from vsf_core.vision_cleaner import encode_crop_jpeg
 
 SURE_CHINESE = 0.8  # signs read with less confidence are often other ones
 APPEARING_MS = 400  # a line that is drawn from left to right is complete by then
+LONGEST_LINE_MS = 30_000  # what stays on screen longer beside changing lines is no subtitle that others should wait for
 _NORM_RE = re.compile(r"[\s\W_]+", flags=re.UNICODE)
 
 
@@ -101,6 +108,11 @@ def _line_joined_or_left(text_a: str, text_b: str) -> bool:
 def _something_else_said(before: list[LineRead], now: list[LineRead]) -> bool:
     """Whether the Chinese lines shown with two equal translations differ: then each is a subtitle of its own."""
     return bool(before and now) and not any(_can_be_one_line(a, b) for a in before for b in now)
+
+
+def _same_chinese(before: list[LineRead], now: list[LineRead]) -> bool:
+    """Whether nothing joined or left the Chinese lines: two rows above one of them are a single sentence."""
+    return len(before) == len(now) > 0 and all(any(_can_be_one_line(a, b) for b in now) for a in before)
 
 
 def _can_be_one_line(a: LineRead, b: LineRead) -> bool:
@@ -262,15 +274,153 @@ def _iter_in_background(source: Iterator, stop: threading.Event, maxsize: int = 
         worker.join(timeout=5.0)
 
 
+@dataclass(slots=True)
+class _CueRead:
+    """What was read in one segment: the text, the Chinese lines, and the picture for the table and the AI."""
+
+    text: str
+    confidence: float
+    lines: list[LineRead] = field(default_factory=list)  # those that make up the text, as far as their places are known
+    chinese: list[LineRead] = field(default_factory=list)
+    picture: np.ndarray | None = None
+    above: int = 0  # rows of `picture` that lie above the region
+
+
+def _whole_picture(seg: CandidateSegment, lines: list[LineRead]) -> tuple[np.ndarray, int]:
+    """
+    The colour crop of the segment, higher where the top line of the subtitle reaches over the region's edge: the
+    reader looks there too (`above_bgr`), and an AI that does not see the accents makes a right line wrong.
+    Gives the picture and how many of its rows lie above the region.
+    """
+    raw = _raw_crop(seg)
+    if seg.above_bgr is None or not lines:
+        return raw, 0
+    _, top, _, bottom = min((line.box for line in lines), key=lambda box: box[1])
+    above = min(round(0.3 * (bottom - top)) - top, len(seg.above_bgr[0]))
+    return (np.vstack([seg.above_bgr[0][-above:], raw]), above) if above > 0 else (raw, 0)
+
+
+@dataclass(slots=True)
+class _Shown:
+    """A subtitle that may still be on screen."""
+
+    entry: SubtitleEntry
+    read: _CueRead  # where its text comes from
+    rows: list[LineRead]
+    longest_ms: int  # how long the piece with this reading was on screen
+    frame: np.ndarray  # of its first piece, for the folder of pictures
+
+    def last_until(self, end_ms: int) -> None:
+        self.entry.end_ms = max(self.entry.end_ms, end_ms)
+
+    def reads_worse_than(self, text: str, confidence: float, shown_ms: int, language: str) -> bool:
+        """A picture made of more frames shows the letters more cleanly."""
+        old = self.entry
+        return (not _is_degraded_read(text, confidence, language), shown_ms) > (
+            not _is_degraded_read(old.text, old.confidence, language),
+            self.longest_ms,
+        )
+
+    def take(self, read: _CueRead, rows: list[LineRead], shown_ms: int) -> None:
+        self.read, self.rows, self.longest_ms = read, rows, shown_ms
+
+    def keep_only(self, rows: list[LineRead]) -> None:
+        """The other rows are a subtitle of their own: text and picture show just these."""
+        self.rows = rows
+        texts = [row.text for row in rows]
+        if sum(text.startswith(DASHES) for text in texts) == 1 and texts[0].startswith(DASHES):
+            texts[0] = texts[0].lstrip("".join(DASHES) + " ")  # it told the two speakers apart
+        self.entry.text = "\n".join(texts)
+        self.entry.confidence = min(row.confidence for row in rows)
+        if self.read.picture is not None:
+            top, bottom = min(row.box[1] for row in rows), max(row.box[3] for row in rows)
+            margin = round(0.3 * min(row.box[3] - row.box[1] for row in rows))
+            first, end = top - margin, bottom + margin
+            for _, y1, _, y2 in (line.box for line in self.read.lines + self.read.chinese):
+                if y1 + y2 < 2 * top:  # the line above; the boxes of two lines may overlap a little
+                    first = max(first, (y2 + top) // 2)
+                elif y1 + y2 > 2 * bottom:
+                    end = min(end, (y1 + bottom) // 2)
+            above = self.read.above
+            self.entry.crop_jpeg = encode_crop_jpeg(self.read.picture[max(0, first + above) : max(0, end + above)])
+
+    def speakers(self) -> list[_Shown]:
+        """Dashes stand before what two people say at once: each line is a subtitle, at the same time."""
+        starts = [i for i, row in enumerate(self.rows) if row.text.startswith(DASHES)]
+        if len(self.rows) < 2 or not starts:
+            return [self]
+        if starts == [0]:
+            if len(self.rows) > 2:
+                return [self]  # nobody knows where the second one begins
+            starts = [1]  # its dash was not read
+        cuts = [0, *(i for i in starts if i), len(self.rows)]
+        parts = [replace(self, entry=replace(self.entry)) for _ in cuts[1:]]
+        for part, first, end in zip(parts, cuts, cuts[1:]):
+            part.keep_only(self.rows[first:end])
+        return parts
+
+
+def _same_row(old: _Shown, row: LineRead, piece: SubtitleEntry, now: LineRead) -> bool:
+    """Whether `now`, a row of `piece`, is the row of `old` that has stayed at its place."""
+    shared = min(row.box[3], now.box[3]) - max(row.box[1], now.box[1])
+    if shared < 0.5 * min(row.box[3] - row.box[1], now.box[3] - now.box[1]):
+        return False
+    before = SubtitleEntry(0, old.entry.start_ms, old.entry.end_ms, row.text, row.confidence)
+    return _same_line(before, SubtitleEntry(0, piece.start_ms, piece.end_ms, now.text, now.confidence))
+
+
+def _rows_apart(shown: list[_Shown], now: _Shown, language: str) -> list[_Shown] | None:
+    """
+    `now` has rows of `shown` and others: two people speak, and each line lasts as long as it is on screen itself.
+    Gives what is on screen now, each with its own beginning, or None where this is not so.
+    """
+    piece, fresh = now.entry, list(now.rows)
+    stayed: list[tuple[_Shown, list[tuple[LineRead, LineRead]]]] = []
+    for old in shown:
+        pairs = []
+        for row in old.rows if piece.end_ms - old.entry.start_ms <= LONGEST_LINE_MS else []:
+            same = next((new for new in fresh if _same_row(old, row, piece, new)), None)
+            if same is not None:
+                fresh.remove(same)
+                pairs.append((row, same))
+        stayed.append((old, pairs))
+    gone = [row for old, pairs in stayed for row in old.rows if not any(row is before for before, _ in pairs)]
+    if not any(pairs for _, pairs in stayed):
+        return None
+    if any(unknown_words(row.text) or row.confidence < CLEAR_CONFIDENCE for row in gone + fresh):
+        return None  # maybe the same row, read badly over a bright scene
+    result = []
+    for old, pairs in stayed:
+        if not pairs:
+            continue
+        kept = [before for before, _ in pairs]
+        if len(kept) < len(old.rows):
+            stays = replace(old, entry=replace(old.entry), rows=kept)
+            old.keep_only([row for row in old.rows if not any(row is k for k in kept)])
+            old = stays
+        rows = [new for _, new in pairs]
+        text = "\n".join(row.text for row in rows)
+        old.keep_only(kept)
+        if old.reads_worse_than(text, min(r.confidence for r in rows), now.longest_ms, language):
+            old.take(now.read, rows, now.longest_ms)
+            old.keep_only(rows)
+        old.last_until(piece.end_ms)
+        result.append(old)
+    if fresh:
+        now.keep_only(fresh)
+        result.append(now)
+    return result
+
+
 def _read_in_parallel(
     engine: SubtitleOCREngine,
     segments: Iterator[CandidateSegment],
     overlay: Future[StaticOverlay | None],
     config: ScanConfig,
-) -> Iterator[tuple[CandidateSegment, tuple[str, float, list[LineRead]]]]:
+) -> Iterator[tuple[CandidateSegment, _CueRead]]:
     """
     Read cues on several threads, each with single-threaded recognizers; the order stays the same.
-    `overlay` is known as soon as the first cue arrives. Gives text, confidence and the lines in Chinese.
+    `overlay` is known as soon as the first cue arrives.
     """
     workers = workload.worker_count()
     pool = ThreadPoolExecutor(
@@ -279,11 +429,12 @@ def _read_in_parallel(
     waiting: deque[tuple[CandidateSegment, Future[list[LineRead]]]] = deque()
     layout = SubtitleLayout()
 
-    def oldest() -> tuple[CandidateSegment, tuple[str, float, list[LineRead]]]:
+    def oldest() -> tuple[CandidateSegment, _CueRead]:
         seg, job = waiting.popleft()
         lines = job.result()
-        text, confidence = join_lines(layout.select([line for line in lines if not line.foreign]))
-        return seg, (text, confidence, [line for line in lines if line.foreign and line.confidence >= SURE_CHINESE])
+        chosen = layout.select([line for line in lines if not line.foreign])
+        chinese = [line for line in lines if line.foreign and line.confidence >= SURE_CHINESE]
+        return seg, _CueRead(*join_lines(chosen), chosen, chinese, *_whole_picture(seg, chosen))
 
     learned = False
     cv_threads = cv2.getNumThreads()
@@ -313,13 +464,33 @@ def _read_in_parallel(
         cv2.setNumThreads(cv_threads)
 
 
+def _raw_crop(seg: CandidateSegment) -> np.ndarray:
+    return seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
+
+
+def _read_frames(engine: SubtitleOCREngine, config: ScanConfig, seg: CandidateSegment) -> _CueRead:
+    """
+    One frame of a cue can read as garbage while its neighbours read cleanly: tries other frames of the same cue
+    until a clean read appears.
+    """
+    picture = _raw_crop(seg)
+    text, conf = _ocr_frame(engine, config, seg.frame_crop_bgr, picture)
+    for alt_raw in seg.alt_raw_crops:
+        if text and not _is_degraded_read(text, conf, config.language):
+            break
+        alt_primary = apply_kmeans_text_filter(alt_raw, config.kmeans_clusters) if config.use_kmeans_filter else alt_raw
+        alt_text, alt_conf = _ocr_frame(engine, config, alt_primary, alt_raw)
+        if _ocr_quality_score(alt_text, alt_conf, config.language) > _ocr_quality_score(text, conf, config.language):
+            text, conf, picture = alt_text, alt_conf, alt_raw
+    return _CueRead(text, conf, picture=picture)
+
+
 def run_extraction_pipeline(
     video_path: str | Path,
     config: ScanConfig,
     ocr_engine: SubtitleOCREngine | None = None,
     on_progress: Callable[[float, float], None] | None = None,
     on_entry_added: Callable[[SubtitleEntry], None] | None = None,
-    on_entry_updated: Callable[[SubtitleEntry], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> list[SubtitleEntry]:
     """
@@ -327,8 +498,7 @@ def run_extraction_pipeline(
 
     Callbacks:
       - on_progress(percent_0_to_100, current_fps)
-      - on_entry_added(new_subtitle_entry)
-      - on_entry_updated(merged_last_subtitle_entry)
+      - on_entry_added(subtitle_entry), in order of time, once nothing about the entry changes any more
       - should_cancel() -> bool
     """
     detectors = {"default": iter_subtitle_segments, "original": iter_original_segments}
@@ -379,107 +549,77 @@ def run_extraction_pipeline(
         )
 
     segments = _iter_in_background(detect(), stop_detector)
-    reads: Iterator[tuple[CandidateSegment, tuple[str, float, list[LineRead]] | None]] = ((seg, None) for seg in segments)
+    reads: Iterator[tuple[CandidateSegment, _CueRead | None]] = ((seg, None) for seg in segments)
     if read_stable_cues:
         reads = _read_in_parallel(engine, segments, overlay, config)
-    longest_ms = 0  # detector "original": how long the piece whose text the last entry has was on screen
     unbroken = True  # detector "original": the letters of the last entry have stayed on screen until this segment
     chinese: list[LineRead] = []  # detector "original": last seen below the last entry
-    for seg, cue_read in reads:
-        if should_cancel and should_cancel():
-            break
-        unbroken = unbroken and seg.continues
-        foreign: list[LineRead] = []
+    shown: list[_Shown] = []  # the last segment with text; more than one where two people speak at once
+    waiting: list[_Shown] = []  # these and what began after them, in order of time
 
-        raw_color = seg.raw_crop_bgr if seg.raw_crop_bgr is not None else seg.frame_crop_bgr
-        if config.language == "images_only":
-            img_counter += 1
-            text = f"[Sub_{img_counter:04d}]"
-            conf = 1.0
-        elif cue_read is not None:
-            text, conf, foreign = cue_read
-            if not text:
+    def hand_over(on_screen: list[_Shown]) -> None:
+        """Give away the entries that are complete: none that is on screen began before them."""
+        while waiting and not any(waiting[0] is s for s in on_screen):
+            for done in waiting.pop(0).speakers():
+                done.entry.index = len(results) + 1
+                results.append(done.entry)
+                if save_dir is not None:
+                    ts_tag = "__".join(
+                        ms_to_srt_timestamp(ms).replace(":", "_").replace(",", "_")
+                        for ms in (done.entry.start_ms, done.entry.end_ms)
+                    )
+                    _save_image_unicode_safe(save_dir / f"sub_{done.entry.index:04d}_{ts_tag}.jpg", done.frame)
+                if on_entry_added:
+                    on_entry_added(done.entry)
+
+    try:
+        for seg, cue_read in reads:
+            if should_cancel and should_cancel():
+                break
+            unbroken = unbroken and seg.continues
+            if config.language == "images_only":
+                img_counter += 1
+                cue_read = _CueRead(f"[Sub_{img_counter:04d}]", 1.0, picture=_raw_crop(seg))
+            elif cue_read is None:
+                cue_read = _read_frames(engine, config, seg)
+            if not cue_read.text:
                 continue
-        else:
-            text, conf = _ocr_frame(engine, config, seg.frame_crop_bgr, raw_color)
+            shown_ms = seg.end_ms - seg.start_ms
+            entry = SubtitleEntry(0, seg.start_ms, seg.end_ms, cue_read.text, cue_read.confidence)
+            entry.crop_jpeg = encode_crop_jpeg(cue_read.picture)
+            now = _Shown(entry, cue_read, rows_of(cue_read.lines), shown_ms, seg.frame_crop_bgr)
+            last = shown[0] if len(shown) == 1 and config.language != "images_only" else None
 
-            # One frame of a cue can read as garbage while its neighbours read cleanly:
-            # retry other frames of the same cue until a clean read appears.
-            for alt_raw in seg.alt_raw_crops:
-                if text and not _is_degraded_read(text, conf, config.language):
-                    break
-                alt_primary = (
-                    apply_kmeans_text_filter(alt_raw, config.kmeans_clusters) if config.use_kmeans_filter else alt_raw
-                )
-                alt_text, alt_conf = _ocr_frame(engine, config, alt_primary, alt_raw)
-                if _ocr_quality_score(alt_text, alt_conf, config.language) > _ocr_quality_score(
-                    text, conf, config.language
-                ):
-                    text, conf, raw_color = alt_text, alt_conf, alt_raw
-
-            if not text:
-                continue
-        crop_jpeg = encode_crop_jpeg(raw_color)
-        shown_ms = seg.end_ms - seg.start_ms
-
-        # Live streaming deduplication with previous entry
-        if (
-            results
-            and config.language != "images_only"
-            # The original rules find the exact frames, so a short gap means that the line was really shown twice
-            and (
-                unbroken
-                and _same_line(results[-1], SubtitleEntry(0, seg.start_ms, seg.end_ms, text, conf))
-                and not _something_else_said(chinese, foreign)
-                and not _line_joined_or_left(results[-1].text, text)
-                if original
-                else (seg.start_ms - results[-1].end_ms) <= config.merge_gap_ms
-                and are_texts_equivalent(results[-1].text, text)
-            )
-        ):
-            last = results[-1]
-            last.end_ms = max(last.end_ms, seg.end_ms)
-            if original:  # a picture made of more frames shows the letters more cleanly
-                better = (not _is_degraded_read(text, conf, config.language), shown_ms) > (
-                    not _is_degraded_read(last.text, last.confidence, config.language),
-                    longest_ms,
-                )
+            if original:  # its rules find the exact frames, so a short gap means that the line was really shown twice
+                stays = unbroken and bool(shown) and not _something_else_said(chinese, cue_read.chinese)
+                joins = last is not None and stays and _same_line(last.entry, entry)
+                joins = joins and not _line_joined_or_left(last.entry.text, entry.text)
+                better = joins and last.reads_worse_than(entry.text, entry.confidence, shown_ms, config.language)
             else:
-                better = _ocr_quality_score(text, conf, config.language) > _ocr_quality_score(
-                    last.text, last.confidence, config.language
+                stays = False
+                joins = last is not None and seg.start_ms - last.entry.end_ms <= config.merge_gap_ms
+                joins = joins and are_texts_equivalent(last.entry.text, entry.text)
+                better = joins and _ocr_quality_score(entry.text, entry.confidence, config.language) > _ocr_quality_score(
+                    last.entry.text, last.entry.confidence, config.language
                 )
-            if better:
-                longest_ms = shown_ms
-                last.text = text
-                last.confidence = conf
-                if crop_jpeg is not None:
-                    last.crop_jpeg = crop_jpeg
-            elif last.crop_jpeg is None and crop_jpeg is not None:
-                last.crop_jpeg = crop_jpeg
-            if on_entry_updated:
-                on_entry_updated(last)
-        else:
-            entry = SubtitleEntry(
-                index=len(results) + 1,
-                start_ms=seg.start_ms,
-                end_ms=seg.end_ms,
-                text=text,
-                confidence=conf,
-                crop_jpeg=crop_jpeg,
-            )
-            results.append(entry)
-            longest_ms = shown_ms
-            if save_dir is not None:
-                ts_tag = "__".join(
-                    ms_to_srt_timestamp(ms).replace(":", "_").replace(",", "_") for ms in (entry.start_ms, entry.end_ms)
-                )
-                img_file = save_dir / f"sub_{entry.index:04d}_{ts_tag}.jpg"
-                _save_image_unicode_safe(img_file, seg.frame_crop_bgr)
-            if on_entry_added:
-                on_entry_added(entry)
-            chinese = []
-        unbroken = True
-        chinese = foreign or chinese
 
+            together = None
+            if joins:
+                last.last_until(seg.end_ms)
+                if better:
+                    last.take(cue_read, now.rows, shown_ms)
+                    last.entry.text, last.entry.confidence = entry.text, entry.confidence
+                if better or last.entry.crop_jpeg is None:
+                    last.entry.crop_jpeg = entry.crop_jpeg or last.entry.crop_jpeg
+            else:
+                if stays and not _same_chinese(chinese, cue_read.chinese):
+                    together = _rows_apart(shown, now, config.language)
+                shown = together or [now]
+                waiting += [s for s in shown if not any(s is w for w in waiting)]
+                waiting.sort(key=lambda s: s.entry.start_ms)
+                hand_over(shown)
+            chinese = cue_read.chinese or (chinese if joins or together else [])
+            unbroken = True
+    finally:
+        hand_over([])  # also what was read before an error
     return results
-
